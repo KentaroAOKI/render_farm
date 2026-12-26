@@ -363,13 +363,13 @@ def mapped_path(value, request):
 def open_scene(request):
     import maya.cmds as cmds
     if request.get("job") or request.get("mappings"):
-        # Match the existing MUR renderer's stable DG mode when evaluating complex rigs.
+        # Use DG evaluation for complex rigs during rendering and path remapping.
         cmds.evaluationManager(mode="off")
     if not request.get("sources") and not request.get("portable"):
         options = {"loadReferenceDepth": "none"} if request.get("lightweight") else {}
         cmds.file(request["scene"], open=True, force=True, prompt=False, executeScriptNodes=False, **options)
         if request.get("mappings") and not request.get("lightweight"):
-            # Native full loading evaluates the complete rig graph, matching the MUR renderer.
+            # Full scene loading evaluates the complete rig graph before remapping.
             # Replace only references that still resolved to an old existing project copy.
             for node in cmds.ls(type="reference") or []:
                 if node == "sharedReferenceNode" or node.rsplit(":", 1)[-1].startswith("_UNKNOWN_REF_NODE_"):

@@ -20,13 +20,13 @@ GUIとワーカーは別プロセスです。**GUIを閉じてもワーカーと
 推奨はファームルート内の `projects/<作品名>/` に、`workspace.mel`、`scenes/`、`sourceimages/`、参照シーン、キャッシュ等を**Mayaプロジェクトの構成のまま**配置する方法です。別の共有フォルダの既存プロジェクトを直接登録することもできます。その場合はすべてのワーカーPCから同じ素材へアクセスできるようにしてください。`data/` と `workers/` にプロジェクトを置かないでください。
 
 ```text
-mur_render_farm/
+render_farm/
   起動.cmd
   projects/
     作品A/
       workspace.mel
-      scenes/c071/c071.mb
-      scenes/c071/History/c071_20260913.mb
+      scenes/shot071/shot071.mb
+      scenes/shot071/History/shot071_20240101.mb
       sourceimages/
       assets/
 ```
@@ -74,7 +74,7 @@ PCの定期通知と実行中の進捗は個別に保存します。画面は変
 ## 5. 作業領域、画像、動画の保存先
 
 ```text
-mur_render_farm/
+render_farm/
   farm/                         実装
   farm_cli.py                   GUI/CLI入口
   launch.ps1, 起動.cmd, start.cmd
@@ -122,7 +122,7 @@ PC名にMachineGuid由来のIDを付け、同名PCの衝突を防ぎます。ツ
 
 新規ジョブID、追加後処理ID、Maya起動回ID、シーン調査ID、公開前の一時IDは16桁の16進数です。既存の32桁IDは変更しません。後処理の作業用グループ名は `g01` 等に短縮し、レイヤー・カメラ名は結果の検証記録に保持します。Windows/UNCのパス文字数を抑えるため、JSON・素材コピーの一時ファイル名も短縮しています。所有権トークン、内容ハッシュ、フレーム識別子は検証・再開の整合性に必要なため、長さを変更しません。変更をワーカーに適用する際は、進行中ジョブの安全な停止とワーカーの再起動が必要です。
 
-レンダーのBeautyはPNG/EXR、AOVはEXRを使います。作業領域では検証済み画像を `raw/` 直下に置きます。途中画像は`rendering/`、破損・中断画像は`quarantine/`です。公開時に再検証し、カメラシェイプ名・レイヤー名・パス名で分けて `raw/c134_Cam1Shape/defaultRenderLayer/beauty/c134_c134_Cam1Shape_beauty.000030.png` のように保存します。同名のカメラは識別子で区別します。
+レンダーのBeautyはPNG/EXR、AOVはEXRを使います。作業領域では検証済み画像を `raw/` 直下に置きます。途中画像は`rendering/`、破損・中断画像は`quarantine/`です。公開時に再検証し、カメラシェイプ名・レイヤー名・パス名で分けて `raw/shot134_Cam1Shape/defaultRenderLayer/beauty/shot134_shot134_Cam1Shape_beauty.000030.png` のように保存します。同名のカメラは識別子で区別します。
 
 ジョブ投入時の「レイヤー」タブで「masterLayer（defaultRenderLayer・シーン全体）」を選択すると、Mayaのシーンレイヤーを単独でレンダリングします。シーン全体だけを出力する場合は、他のレイヤーのチェックを外してください。出力先は `masterLayer/beauty/` と選択した各AOVのフォルダです。Beautyは指定した形式、AOVはEXRです。シーン情報を再調査するとMaya側のレンダリング有効設定を反映します。以前の調査でシーンレイヤーが含まれていなかった場合も未選択の状態で追加表示します。
 
@@ -136,15 +136,15 @@ PC名にMachineGuid由来のIDを付け、同名PCの衝突を防ぎます。ツ
 
 ## 6. 任意の後処理と結果HTML
 
-単独スクリプト `tools/export_fastdvd.py` は、EXRジョブでは公開時に `manifest.json` の `ocio_png` に記録された `raw/<カメラ>/masterLayer/OCIO_PNG/` をカメラ別に使用します。個別レイヤーのEXRは処理しません。OCIO変換や欠落したPNGの再生成は行いません。従来のPNGジョブは各レイヤーのBeauty連番を使用します。出力は `raw_FastDVDnet/` のデノイズ済みPNG連番と `processed_FastDVDnet/` のProRes 4444 MOVです。`--scene c257 --dry-run` で対象の出力名と枚数を確認できます。実行にはFastDVDnet環境を設定してください。
+単独スクリプト `tools/export_fastdvd.py` は、EXRジョブでは公開時に `manifest.json` の `ocio_png` に記録された `raw/<カメラ>/masterLayer/OCIO_PNG/` をカメラ別に使用します。個別レイヤーのEXRは処理しません。OCIO変換や欠落したPNGの再生成は行いません。従来のPNGジョブは各レイヤーのBeauty連番を使用します。出力は `raw_FastDVDnet/` のデノイズ済みPNG連番と `processed_FastDVDnet/` のProRes 4444 MOVです。`--scene shot257 --dry-run` で対象の出力名と枚数を確認できます。実行にはFastDVDnet環境を設定してください。
 
 既定は追加処理なしです。投入時にFFV1動画化やFastDVDnet sigma 10を選べます。PNG Beauty連番が対象で、AOV原本を残します。FFmpegを `bin/ffmpeg.exe` に置くと未指定時に自動検出します。FastDVDnetはMaya付属Pythonとは別の `bin/WinPython/<展開フォルダ>/python/python.exe` と `tools/fastdvdnet/models.py`、`fastdvdnet.py`、`model.pth` を使用します。[tools/setup_fastdvdnet.py](tools/setup_fastdvdnet.py) が導入用です。大容量のPython・モデル・実行ファイルはGitHub公開対象から除外されています。USB梱包ではこの任意環境を自動収録しないため、USB側に別途配置して環境診断してください。
 
 後処理依存環境が不足すると後処理は失敗し、元画像とログは残ります。FastDVDnetの依存環境読み込みが60秒を超えた場合は診断結果に記録します。動画だけを指定したジョブではFastDVDnetの依存環境を診断しません。完了ジョブは「後から動画化・デノイズ」で公開済みPNG Beautyから処理でき、Maya再レンダリングは不要です。追加結果は同じシーン結果フォルダの `postprocess/<日時>/` に保存し、「後処理結果を開く」で表示できます。投入時の結果は `processed/<日時>/` に保存します。EXR Beautyの追加後処理は未対応です。
 
-シーン一覧の「結果HTML・全動画を連結」は、`results/dashboard.html` と `results/dashboard/<日時>/` のH.264 MP4・サムネイル・連結動画 `combined.mp4` を**手動で作成**します。HTMLでは過去の動画も確認できます。連結動画には、動画化できる結果のうち各シーンの最新フォルダの全カメラをシーン名の自然順で収録します。テロップは `c039_20261130_141120 / c039_CamShape` のように実際の結果フォルダ名とカメラ名を表示します。
+シーン一覧の「結果HTML・全動画を連結」は、`results/dashboard.html` と `results/dashboard/<日時>/` のH.264 MP4・サムネイル・連結動画 `combined.mp4` を**手動で作成**します。HTMLでは過去の動画も確認できます。連結動画には、動画化できる結果のうち各シーンの最新フォルダの全カメラをシーン名の自然順で収録します。テロップは `shot039_20240101_100000 / shot039_CamShape` のように実際の結果フォルダ名とカメラ名を表示します。
 
-末尾の `_YYYYMMDD_HHMMSS` と同一秒の連番を比較し、日付なしのフォルダには完了ジョブの公開時刻を使います。公開記録のない日付なしフォルダは初回分として扱います。`c118` と `c118_a` などは別シーンです。連結順は出力先の `manifest.json` の `combined_sources` で確認できます。元画像・元動画・ジョブ記録は変更しません。HTML内の相対パスで動画を再生するので、移動時は `results/` 全体を保ってください。FFmpegと日本語表示用フォントが必要です。
+末尾の `_YYYYMMDD_HHMMSS` と同一秒の連番を比較し、日付なしのフォルダには完了ジョブの公開時刻を使います。公開記録のない日付なしフォルダは初回分として扱います。`shot118` と `shot118_a` などは別シーンです。連結順は出力先の `manifest.json` の `combined_sources` で確認できます。元画像・元動画・ジョブ記録は変更しません。HTML内の相対パスで動画を再生するので、移動時は `results/` 全体を保ってください。FFmpegと日本語表示用フォントが必要です。
 
 階層化された結果は公開フォルダ・カメラごとに1本の動画にします。`raw/<カメラ>/masterLayer/OCIO_PNG/` のPNGを優先し、欠けたフレームだけ同じカメラの `masterLayer/beauty/` のEXRを表示色に変換します。BeautyをPNGでレンダリングした場合も使用できます。個別レイヤーや同じ公開フォルダの処理済み動画は連結しません。個別レイヤーしかない場合はそのカメラをスキップします。旧形式のフラットな結果や外部素材では従来どおり既存動画を優先します。
 
@@ -156,7 +156,7 @@ HTML作成時は入力画像・動画のSHA256を初回に計算し、`data/resu
 
 完了後は `results/dashboard.html` と、UIの完了欄に表示された `results/dashboard/<日時>/` を残せば、古い日時フォルダを整理できます。処理中は整理を避けてください。原本リンクと次回作成には各シーンの元データが必要です。EXRから今回変換した中間PNGは `results/dashboard/<日時>/OCIO_PNG/0001/` などに保存します。再利用時は過去の中間PNGをコピーしないため、保存したい中間PNGがある場合は整理前に退避してください。
 
-他ファームの連番は `results/c020/raw/beauty.000001.png`、`beauty.000002.png` のように置き、連番FPSを設定して作成ボタンを押します。EXRも対応します。シーン別FPSは `results/c020/sequence.json` の `{"fps":"24"}` を優先します。既存動画があれば同じシーンのrawから重複して動画化しません。HTML用の `results/dashboard/` に原本は置かないでください。未検証・検証失敗と明記された成果物は対象外です。初回生成後に結果が増えたらボタンを再度押してください。
+他ファームの連番は `results/shot020/raw/beauty.000001.png`、`beauty.000002.png` のように置き、連番FPSを設定して作成ボタンを押します。EXRも対応します。シーン別FPSは `results/shot020/sequence.json` の `{"fps":"24"}` を優先します。既存動画があれば同じシーンのrawから重複して動画化しません。HTML用の `results/dashboard/` に原本は置かないでください。未検証・検証失敗と明記された成果物は対象外です。初回生成後に結果が増えたらボタンを再度押してください。
 
 ## シーン調査
 
@@ -208,10 +208,10 @@ mayapy tools/inspect_post_range_curves.py --scene "<scene_id>"
 | [farm/results.py](farm/results.py) / [farm/results_dashboard.py](farm/results_dashboard.py) | 読みやすい結果フォルダ、旧結果移行、HTMLと連結動画 |
 | [farm/package.py](farm/package.py) | 独立したUSBファームの作成 |
 
-CLIは対応するMayaの `mayapy.exe` で実行します。`farm_cli.py` は省略時に自身の置かれたフォルダをルートにします。別ルートを操作する場合はサブコマンドより前に `--root <フォルダ>` を付けてください。
+CLIは対応するMayaの `mayapy.exe` で実行します。以下の例では `mayapy.exe` が PATH に登録されている前提です。未登録の場合は `$mayaPython` に実際の実行ファイルのパスを指定してください。`farm_cli.py` は省略時に自身の置かれたフォルダをルートにします。別ルートを操作する場合はサブコマンドより前に `--root <フォルダ>` を付けてください。
 
 ```powershell
-$mayaPython = 'C:\Program Files\Autodesk\Maya2027\bin\mayapy.exe'
+$mayaPython = (Get-Command mayapy.exe -ErrorAction Stop).Source
 & $mayaPython -B .\farm_cli.py status
 & $mayaPython -B .\farm_cli.py diagnose
 & $mayaPython -B .\farm_cli.py add-project '.\projects\作品A' --maya 2027
@@ -225,6 +225,8 @@ $mayaPython = 'C:\Program Files\Autodesk\Maya2027\bin\mayapy.exe'
 & $mayaPython -B .\farm_cli.py postprocess <完了job-id> --video
 & $mayaPython -B .\farm_cli.py results-dashboard --fps 24
 ```
+
+テストで使う `oiiotool` は `MTOA_LOCATION`、使用中のMayaに対応するArnold、標準インストール先の対応版（新しい順）、PATH の順で探します。見つからない場合は、そのツールを必要とするテストだけをスキップします。
 
 主なPython APIは `Store`、`refresh_scene_list`、`enqueue`、`Supervisor`、`export_package`、`run_late_postprocess`、`build_dashboard` です。CLIの `job` と `job-post` は現在のrevisionが必須です。`status` でID・revision・状態を読み、変更後は再読込してください。共有状態のschemaは1です。開発者は `mayapy.exe -B -m unittest discover -s tests -p 'test_*.py'` で独立した自動テストを実行できます。実Maya/複数PC/USBの実機試験は別途必要で、2026実機試験も未完了です。実施済みの範囲は [VALIDATION.md](VALIDATION.md) を参照してください。
 
