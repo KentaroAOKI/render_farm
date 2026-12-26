@@ -158,6 +158,35 @@ HTML作成時は入力画像・動画のSHA256を初回に計算し、`data/resu
 
 他ファームの連番は `results/c020/raw/beauty.000001.png`、`beauty.000002.png` のように置き、連番FPSを設定して作成ボタンを押します。EXRも対応します。シーン別FPSは `results/c020/sequence.json` の `{"fps":"24"}` を優先します。既存動画があれば同じシーンのrawから重複して動画化しません。HTML用の `results/dashboard/` に原本は置かないでください。未検証・検証失敗と明記された成果物は対象外です。初回生成後に結果が増えたらボタンを再度押してください。
 
+## シーン調査
+
+ファームのルートで、Maya付属のPythonから以下を順に実行します。
+
+```powershell
+mayapy tools/audit_scene_ranges.py .
+mayapy tools/audit_camera_keys.py .
+mayapy tools/build_all_scene_frame_report.py
+```
+
+CSVは `data/all_scene_frame_audit.csv` に出力されます。プレビューは各シーンの登録プロジェクトの `movies/` から探します。シーン名と同名のAVIを優先し、末尾にアンダースコアと識別子が付いたAVIも対象にします。
+
+目視確認の結果は任意で `data/scene_review_notes.json` に保存します。キーは調査結果の `scene_id` です。このファイルはGit管理外です。
+
+```json
+{
+  "<scene_id>": {"visual_tail_estimate": "目視で推定した終了位置", "assessment": "確認内容"}
+}
+```
+
+次の調査には `--scene` で対象を指定します。シーン名が重複するときはIDを使います。複数指定する場合はオプションを繰り返します。
+
+```powershell
+mayapy tools/check_outside_camera_motion.py --scene "<scene_id>" --frame 1 --frame 2
+mayapy tools/inspect_post_range_curves.py --scene "<scene_id>"
+```
+
+`--frame` を省略すると、開始直前・開始・終了・終了直後の4点でジョブの先頭カメラを調べます。
+
 ## 7. USBへ梱包
 
 「素材の梱包」で持ち出すシーンを選び、**空の保存先フォルダ**を指定します。開始時は選択シーンだけをMayaで詳細調査し、必要な外部素材・不足素材・プラグインを確認します。その後、梱包用素材をハッシュ付きキャッシュに取り込み、プロジェクト全体と検出された外部素材をコピーします。つまり、シーン詳細の調査だけで梱包する素材を最小限に限定するわけではありません。コピー中の変更、保存先容量、FAT32の4GiB制限を検査します。警告と旧パス対応表を画面および保存先の `package_warnings.json`・`package_mappings.json` に記録します。

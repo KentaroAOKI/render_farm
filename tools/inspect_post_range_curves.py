@@ -6,17 +6,15 @@ from pathlib import Path
 root = Path(__file__).resolve().parents[1]
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from farm.store import Store
-state = Store(root).read()
-audit = json.loads((root / "data/scene_range_audit.json").read_text(encoding="utf-8"))
-items = {row["scene"].split("/")[-1]: row for row in audit["results"]}
+from survey_selection import select_scenes
+items, _ = select_scenes(root)
 
 import maya.standalone
 maya.standalone.initialize(name="python")
 import maya.cmds as cmds
 
-for name in ("c138", "c146", "c148", "c165_a"):
-    item = items[name]
+for item in items:
+    name = item["scene"].split("/")[-1]
     cmds.file(item["path"], open=True, force=True, prompt=False,
               executeScriptNodes=False, loadReferenceDepth="none")
     curves = []
