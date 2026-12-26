@@ -12,6 +12,41 @@ from farm.results_dashboard import collect_results, page, natural, build_dashboa
 
 
 class DashboardTests(unittest.TestCase):
+    def test_legacy_packed_master_excluded_but_real_rgb_kept(self):
+        base = self.store.root / 'results/shot157'
+        paths = ['raw/cam/masterLayer/beauty/shot.000001.exr',
+                 'raw/real/masterLayer/beauty/shot.000001.exr']
+        for name in paths:
+            p = base / name
+            p.parent.mkdir(parents=True)
+            p.write_bytes(b'fixture')
+        atomic_json(base / 'manifest.json', {'verified': True, 'masterLayer': [
+            {'path': paths[0], 'channels': ['Fog.R', 'Fog.G', 'Fog.B'], 'layers': ['Fog']},
+            {'path': paths[1], 'channels': ['R', 'G', 'B', 'A']}]})
+        clip, = collect_results(self.store)[1]
+        self.assertEqual(clip['camera'], 'real')
+
+    def test_resume_after_interrupted_conversion(self):
+        from PySide6.QtGui import QImage
+        ffmpeg = Path(__file__).resolve().parents[1] / 'bin/ffmpeg.exe'
+        if not ffmpeg.is_file():
+            self.skipTest('Requires farm FFmpeg')
+        for folder in ['shot001', 'shot002']:
+            target = self.store.root / 'results' / folder
+            target.mkdir(parents=True)
+            image = QImage(64, 64, QImage.Format_RGB888)
+            image.fill(0)
+            self.assertTrue(image.save(str(target / 'beauty.000001.png')))
+        def interrupt(event):
+            if event['phase'].endswith(': shot002'):
+                raise InterruptedError()
+        with self.assertRaises(InterruptedError):
+            build_dashboard(self.store, {'ffmpeg': str(ffmpeg)}, progress=interrupt)
+        result = build_dashboard(self.store, {'ffmpeg': str(ffmpeg)})
+        self.assertEqual(result['reused'], 1)
+        self.assertEqual(result['videos'], 2)
+        self.assertTrue((self.store.root / result['media'] / 'combined.mp4').is_file())
+
     def test_input_checks_skip_unchanged_and_detect_edits(self):
         from farm.results_dashboard import InputChecks
         from unittest.mock import patch

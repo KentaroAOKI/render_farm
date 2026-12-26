@@ -1,5 +1,6 @@
 """Offline HTML previews and a captioned H.264 reel of published result videos."""
 import html
+import json
 import os
 from pathlib import Path
 import re
@@ -199,6 +200,17 @@ def collect_results(store, sequence_fps='24', checks=None):
         for packed in manifest.get('multiLayer', []):
             guard()
             legacy_packed.add(indexed(path.parent, packed['path']))
+        # Older publications stored packed layer.R/G/B channels under masterLayer.
+        # Only exclude these named-channel EXRs, never a real RGB master render.
+        for packed in manifest.get('masterLayer') or []:
+            guard()
+            if not isinstance(packed, dict) or not packed.get('path'):
+                continue
+            channels = set(packed.get('channels') or [])
+            if (Path(packed['path']).suffix.lower() == '.exr'
+                    and not {'R', 'G', 'B'} <= channels
+                    and (packed.get('layers') or any(c.endswith('.R') for c in channels))):
+                legacy_packed.add(indexed(path.parent, packed['path']))
         job = state['jobs'].get(manifest.get('job_id') or manifest.get('job', {}).get('id'))
         if not job and manifest.get('frames'):
             sid, name = identity(folder)
@@ -426,6 +438,45 @@ def previous_clips(results):
         return {}
 
 
+def interrupted_clips(root):
+    """Read only completed MP4/JPEG pairs left by interrupted builds."""
+    clips = {}
+    for journal in sorted((root / 'workers').glob('*/dashboard/*/clips.jsonl')):
+        try:
+            folder = inside(root, journal.parent.relative_to(root) / 'output')
+            if not folder.is_dir():
+                continue
+            with journal.open(encoding='utf-8') as stream:
+                for line in stream:
+                    try:
+                        clip = json.loads(line)
+                        clips[clip['reuse_key']] = (folder, clip, clip['hashes'])
+                    except (ValueError, KeyError, TypeError):
+                        continue
+        except (OSError, ValueError):
+            continue
+    return clips
+
+
+def record_clip(work, video, hashes):
+    names = (video['browser'], video['thumbnail'])
+    record = {key: video[key] for key in ('reuse_key', 'browser', 'thumbnail', 'original', 'caption')}
+    record['hashes'] = {name: hashes[name] for name in names}
+    with (work / 'clips.jsonl').open('a', encoding='utf-8') as stream:
+        stream.write(json.dumps(record, ensure_ascii=False) + '\n')
+
+
+def clip_key(video, tools_key, filters, encoding, thumb_filter, config):
+    sources = [(s.get('frame'), Path(s['path']).suffix.lower(), s['sha256'])
+               for s in video.get('sequence', [video])]
+    ocio_key = None
+    if any(ext == '.exr' for _, ext, _ in sources):
+        processor, profile = display_processor(video.get('maya_view'), config)
+        ocio_key = (profile, processor.getCacheID() if processor is not None else None)
+    return digest([1, tools_key, filters, encoding, thumb_filter, video['caption'], video.get('fps'),
+                   video['original'], sources, ocio_key])
+
+
 def copy_clip(previous, output, browser, thumbnail, verified):
     if not previous:
         return False
@@ -465,7 +516,8 @@ def build_dashboard(store, config, progress=None, cancelled=None):
         checks = InputChecks(store.root, guard)
         state, videos, previews = collect_results(store, config.get('sequence_fps', '24'), checks)
         guard()
-        previous = previous_clips(store.root / 'results')
+        previous = interrupted_clips(store.root)
+        previous.update(previous_clips(store.root / 'results'))
         copied_hashes = {}
         reused = 0
         stamp = time.strftime('%Y%m%d_%H%M%S')
@@ -526,18 +578,12 @@ def build_dashboard(store, config, progress=None, cancelled=None):
             filters = ('scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,'
                        'setsar=1,fps=24,drawtext=fontfile=font.ttc:textfile=caption.txt:expansion=none:'
                        'fontsize=36:fontcolor=white:box=1:boxcolor=black@0.65:boxborderw=12:x=24:y=24')
-            sources = [(s.get('frame'), s['path'].suffix.lower(), s['sha256'])
-                       for s in video.get('sequence', [video])]
-            ocio_key = None
-            if any(ext == '.exr' for _, ext, _ in sources):
-                processor, profile = display_processor(video.get('maya_view'), config)
-                ocio_key = (profile, processor.getCacheID() if processor is not None else None)
-            key = digest([1, tools_key, filters, encoding, thumb_filter, caption, video.get('fps'),
-                          video['original'], sources, ocio_key])
+            key = clip_key(video, tools_key, filters, encoding, thumb_filter, config)
             video.update(browser=browser, thumbnail=thumbnail, reuse_key=key)
             if key in previous:
                 report('前回の動画とサムネイルをコピー中: ' + video['name'], index - 1, len(videos))
                 if copy_clip(previous[key], output, browser, thumbnail, copied_hashes):
+                    record_clip(work, video, copied_hashes)
                     reused += 1
                     continue
                 # A missing or damaged pair must never block a fresh encode.
@@ -556,6 +602,9 @@ def build_dashboard(store, config, progress=None, cancelled=None):
                 inputs = ['-r', video['fps'], '-f', 'concat', '-safe', '0', '-i', 'sequence.txt']
             command(['-n', *inputs, '-map', '0:v:0', '-an', '-vf', filters, *encoding, browser])
             command(['-n', '-i', browser, '-frames:v', '1', '-vf', thumb_filter, thumbnail])
+            for name in (browser, thumbnail):
+                copied_hashes[name] = sha256(output / name, lambda _: guard())
+            record_clip(work, video, copied_hashes)
         reel = latest_reel(state, videos)
         if reel:
             report('各シーンの最新動画を連結中', len(videos), len(videos))
