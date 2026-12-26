@@ -82,13 +82,16 @@ def main():
     if req["options"].get("video"):
         ffmpeg = req["config"]["ffmpeg"]
         size, _ = png_rgb(images[0])
-        video = output / "video.mkv"
+        video = output / ("video.avi" if req.get("video_container") == "avi" else "video.mkv")
+        # Windows DIB readers in After Effects expect a positive height and bottom-up rows.
+        codec = (["-vf", "vflip", "-c:v", "rawvideo", "-pix_fmt", "bgr24", "-flipped_raw_rgb", "1"] if video.suffix == ".avi"
+                 else ["-c:v", "ffv1", "-level", "3", "-pix_fmt", "bgr0"])
         rate = Fraction(str(req["fps"]))
         expected = []
         with (output / "ffmpeg.log").open("wb") as log:
             process = subprocess.Popen([ffmpeg, "-v", "error", "-n", "-f", "rawvideo", "-pixel_format", "rgb24",
-                "-video_size", "%dx%d" % size, "-framerate", str(rate), "-i", "pipe:0", "-an", "-c:v", "ffv1",
-                "-level", "3", "-pix_fmt", "bgr0", video.name], cwd=output, stdin=subprocess.PIPE, stdout=log, stderr=log, **command_flags())
+                "-video_size", "%dx%d" % size, "-framerate", str(rate), "-i", "pipe:0", "-an", *codec,
+                video.name], cwd=output, stdin=subprocess.PIPE, stdout=log, stderr=log, **command_flags())
             try:
                 for index, image in enumerate(images):
                     actual, pixels = png_rgb(image)
@@ -99,7 +102,7 @@ def main():
                     progress("動画化", index + 1)
                 process.stdin.close()
                 if process.wait() != 0:
-                    raise RuntimeError("FFV1エンコードに失敗しました")
+                    raise RuntimeError("動画エンコードに失敗しました")
             finally:
                 if process.poll() is None:
                     process.kill()

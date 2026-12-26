@@ -35,7 +35,7 @@ def atomic_json(path, data):
     tmp = path.with_name(path.name + "." + uuid.uuid4().hex[:16] + ".tmp")
     try:
         with tmp.open("w", encoding="utf-8", newline="\n") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2, allow_nan=False)
+            f.write(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False))
             f.flush()
             os.fsync(f.fileno())
         for attempt in range(10):

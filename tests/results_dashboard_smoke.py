@@ -28,6 +28,7 @@ for name, color, fps in [('c10', 'blue', 24), ('c2_日本語', 'red', 12)]:
         state['jobs'][job['id']] = job
         state['scenes'][name] = {'id': name, 'name': name, 'state': 'complete'}
     atomic_json(base / 'manifest.json', {'verified': True, 'job_id': job['id'],
+                'groups': [{'camera': '|rig|camera_' + name}],
                 'files': [{'path': 'video.mkv', 'sha256': sha256(video)}]})
     originals[video] = sha256(video)
 before = store.read()
@@ -46,6 +47,7 @@ assert stream['avg_frame_rate'] == '24/1'
 assert int(stream['nb_read_frames']) == 9, stream
 manifest = read_json(root / result['media'] / 'manifest.json')
 assert [v['name'] for v in manifest['videos']] == ['c2_日本語', 'c10']
+assert [v['camera'] for v in manifest['videos']] == ['camera_c2_日本語', 'camera_c10']
 assert (root / result['media'] / '0001.jpg').is_file()
 saved = (root / result['html']).read_bytes()
 try:

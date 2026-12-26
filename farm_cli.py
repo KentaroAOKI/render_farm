@@ -13,6 +13,7 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("gui")
     sub.add_parser("status")
+    sub.add_parser("migrate-state")
     sub.add_parser("diagnose")
     preview = sub.add_parser("results-dashboard", help="Generate thumbnail HTML and a captioned reel from results videos/image sequences")
     preview.add_argument("--fps", default="24", help="FPS of external image sequences (default: 24)")
@@ -41,6 +42,15 @@ def main():
     edit.add_argument("--revision", type=int, required=True)
     edit.add_argument("--video", choices=["on", "off"], required=True)
     edit.add_argument("--fastdvdnet", choices=["on", "off"], required=True)
+    timeout = sub.add_parser("job-timeout", help="Edit an inactive job's frame timeout; preserve rendered images")
+    timeout.add_argument("id")
+    timeout.add_argument("--revision", type=int, required=True)
+    timeout.add_argument("--minutes", type=float, required=True)
+    job_range = sub.add_parser("job-range", help="Edit the frame range of an untouched pending job")
+    job_range.add_argument("id")
+    job_range.add_argument("--revision", type=int, required=True)
+    job_range.add_argument("--start", type=int, required=True)
+    job_range.add_argument("--end", type=int, required=True)
     work = sub.add_parser("worker")
     work.add_argument("--once", action="store_true")
     sub.add_parser("stop")
@@ -65,7 +75,9 @@ def main():
     if args.command == "gui":
         from farm.gui import run
         return run(args.root)
-    if args.command == "status":
+    if args.command == "migrate-state":
+        result = {"migrated": store.migrate()}
+    elif args.command == "status":
         result = store.read()
     elif args.command == "add-project":
         result = store.add_project(args.path, args.maya, extras=args.extra)
@@ -82,6 +94,10 @@ def main():
         store.action(args.id, args.action, args.revision)
     elif args.command == "job-post":
         result = store.update_job_post(args.id, {"video": args.video == "on", "fastdvdnet": args.fastdvdnet == "on"}, args.revision)
+    elif args.command == "job-timeout":
+        result = store.update_job_timeout(args.id, args.minutes, args.revision)
+    elif args.command == "job-range":
+        result = store.update_job_range(args.id, args.start, args.end, args.revision)
     elif args.command == "worker":
         from farm.worker import Supervisor
         Supervisor(args.root).run(once=args.once)

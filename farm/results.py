@@ -14,6 +14,53 @@ def readable(value):
     return name
 
 
+def output_folders(names, *, cameras=False, reserved=()):
+    """Preserve Maya names unless they collide on a Windows share."""
+    folders = {}
+    used = {'main', *reserved}
+    for name in sorted(set(names)):
+        label = readable(name.rsplit('|', 1)[-1] if cameras else name)
+        if len(label) > 48 or label.casefold() in used:
+            label = label[:38] + '__' + digest(name)[:8]
+        if label.casefold() in used:
+            raise ValueError('出力フォルダ名が重複しています: ' + name)
+        folders[name] = label
+        used.add(label.casefold())
+    return folders
+
+
+def image_prefix(scene, camera_folder):
+    return f"{scene}_{camera_folder}_"
+
+
+def organize_raw(frames, settings, scene):
+    """Map working files to publication paths without editing the checkpoint."""
+    cameras = output_folders(settings['cameras'], cameras=True)
+    layers = output_folders(settings['layers'], reserved=('masterlayer', 'multilayer'))
+    if 'defaultRenderLayer' in layers:
+        layers['defaultRenderLayer'] = 'masterLayer'
+    passes = output_folders(f.get('pass', 'beauty') for frame in frames.values() for f in frame['files'])
+    sources = {}
+    for frame in frames.values():
+        directory = Path('raw') / cameras[frame['camera']] / layers[frame['layer']]
+        prefix = image_prefix(scene, cameras[frame['camera']])
+        for file in frame['files']:
+            source = Path(file['path'])
+            name = file.get('pass', 'beauty')
+            stem = passes[name]
+            if name.startswith('crypto_'):
+                match = re.search(re.escape(name) + r'(\d+)(?:[_.]-?\d+)?$', source.stem, re.I)
+                if match:
+                    stem += match[1]
+            leaf = f"{prefix}{stem}.{frame['frame']:06d}{source.suffix.lower()}"
+            path = (directory / passes[name] / leaf).as_posix()
+            if path in sources:
+                raise ValueError('公開先の画像名が重複しています: ' + path)
+            sources[path] = file['path']
+            file['path'] = path
+    return sources
+
+
 def scene_name(state, job):
     scene = state.get('scenes', {}).get(job['scene_id'], {})
     name = scene.get('logical') or scene.get('name') or job.get('name') or 'scene'

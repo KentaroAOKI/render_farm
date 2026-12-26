@@ -6,6 +6,16 @@ from farm import maya_entry
 
 
 class SceneMetadataTests(unittest.TestCase):
+    def test_cached_setup_offers_scene_layer_without_changing_selection(self):
+        from farm.assets import stored_job_metadata
+        scene = {"metadata": {"layers": [{"name": "fog", "kind": "setup", "enabled": True}],
+                              "aovs": [{"name": "emission", "layers": ["fog"]}]}}
+        info = stored_job_metadata(scene)
+        self.assertEqual(info["layers"][0]["name"], "defaultRenderLayer")
+        self.assertEqual(info["settings"]["layers"], ["fog"])
+        self.assertIn("defaultRenderLayer", info["aovs"][0]["layers"])
+        self.assertEqual(len(scene["metadata"]["layers"]), 1)
+
     def test_catalog_returns_metadata_despite_unknown_nodes_without_arnold(self):
         maya = ModuleType("maya")
         cmds = MagicMock()

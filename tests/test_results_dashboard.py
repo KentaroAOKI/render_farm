@@ -1,15 +1,48 @@
 import sys
+import subprocess
 import unittest
 import uuid
 from pathlib import Path
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from farm.common import atomic_json, sha256, FileLock
+from farm.common import atomic_json, sha256, FileLock, read_json
 from farm.store import Store
-from farm.results_dashboard import collect_results, page, natural, build_dashboard, sort_saved_dashboard
+from farm.results_dashboard import collect_results, page, natural, build_dashboard, sort_saved_dashboard, latest_reel
 
 
 class DashboardTests(unittest.TestCase):
+    def test_input_checks_skip_unchanged_and_detect_edits(self):
+        from farm.results_dashboard import InputChecks
+        from unittest.mock import patch
+        root = self.store.root
+        source = root / 'results/c001/beauty.000001.png'
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b'one')
+        def run():
+            checks = InputChecks(root, lambda: None)
+            clip, = collect_results(self.store, checks=checks)[1]
+            self.assertEqual(checks.checksum(source), clip['sha256'])
+            return checks
+        with patch('farm.results_dashboard.sha256', wraps=sha256) as hash_file:
+            run().finish()
+            self.assertEqual(hash_file.call_count, 1)
+            run().finish()
+            self.assertEqual(hash_file.call_count, 1)
+            source.write_bytes(b'changed')
+            checks = run()
+            self.assertEqual(hash_file.call_count, 2)
+            source.write_bytes(b'changed again')
+            with self.assertRaises(ValueError):
+                checks.finish()
+
+    def test_cancel_during_scan(self):
+        from farm.results_dashboard import InputChecks
+        def stop():
+            raise InterruptedError()
+        (self.store.root / 'results').mkdir(exist_ok=True)
+        with self.assertRaises(InterruptedError):
+            collect_results(self.store, checks=InputChecks(self.store.root, stop))
+
     def setUp(self):
         self.store = Store(Path(__file__).parent / 'runtime' / ('dashboard_unit_' + uuid.uuid4().hex))
 
@@ -24,6 +57,70 @@ class DashboardTests(unittest.TestCase):
             state['jobs'][job_id] = job
         atomic_json(base / 'manifest.json', {'verified': True, **({'job_id': job_id, 'files': [file]} if late
                     else {'job': job, 'post': {'files': [file]}})})
+
+    def test_reel_versions_and_reused_plain_folder(self):
+        import time
+        folders = ['c118', 'c118_a', 'c118_a_20261201_232732_2',
+                   'c118_a_20261201_232732_10', 'c118_a_20261201_232732_10',
+                   'c134', 'c134_20261205_033954', 'c258_001', 'c258_002']
+        clips = [{'original': f'{folder}/camera{i}.mp4'} for i, folder in enumerate(folders)]
+        state = {'jobs': {'new': {'publication': 'results/c134', 'state': 'complete',
+                                  'updated': time.mktime((2026, 12, 5, 16, 1, 46, 0, 0, -1))}}}
+        self.assertEqual(latest_reel(state, clips), [clips[i] for i in (0, 3, 4, 5, 7, 8)])
+
+    def test_latest_reel_keeps_history_and_captions(self):
+        from PySide6.QtGui import QImage
+        ffmpeg = Path(__file__).resolve().parents[1] / 'bin/ffmpeg.exe'
+        if not ffmpeg.is_file():
+            self.skipTest('Requires farm FFmpeg')
+        for folder in ('c039', 'c039_20261130_070345', 'c039_20261130_141120'):
+            target = self.store.root / 'results' / folder / 'raw/c039_CamShape/masterLayer/OCIO_PNG'
+            target.mkdir(parents=True)
+            image = QImage(64, 64, QImage.Format_RGB888)
+            image.fill(0)
+            self.assertTrue(image.save(str(target / 'beauty.000001.png')))
+        result = build_dashboard(self.store, {'ffmpeg': str(ffmpeg)})
+        output = self.store.root / result['media']
+        manifest = read_json(output / 'manifest.json')
+        self.assertEqual(len(manifest['videos']), 3)
+        linked = [v['caption'] for v in manifest['videos'] if v['browser'] in manifest['combined_sources']]
+        self.assertEqual(linked, ['c039_20261130_141120 / c039_CamShape'])
+        self.assertTrue((output / 'combined.mp4').is_file())
+
+    def test_reuse_is_independent_and_recovers_from_damage(self):
+        from PySide6.QtGui import QImage
+        ffmpeg = Path(__file__).resolve().parents[1] / 'bin/ffmpeg.exe'
+        if not ffmpeg.is_file():
+            self.skipTest('Requires farm FFmpeg')
+        root = self.store.root
+        image = QImage(64, 64, QImage.Format_RGB888)
+        image.fill(0)
+        def add(folder):
+            target = root / 'results' / folder / 'raw/cam/masterLayer/OCIO_PNG'
+            target.mkdir(parents=True)
+            self.assertTrue(image.save(str(target / 'beauty.000001.png')))
+        def build(count):
+            result = build_dashboard(self.store, {'ffmpeg': str(ffmpeg)})
+            self.assertEqual(result['reused'], count)
+            return root / result['media']
+        add('c002')
+        first = build(0)
+        add('c001')
+        second = build(1)
+        for suffix in ['mp4', 'jpg']:
+            old = first / ('0001.' + suffix)
+            new = second / ('0002.' + suffix)
+            self.assertFalse(old.samefile(new))
+            self.assertEqual(sha256(old), sha256(new))
+        first.rename(first.with_name('unavailable'))
+        html = (root / 'results/dashboard.html').read_text(encoding='utf-8')
+        self.assertNotIn('dashboard/' + first.name + '/', html)
+        for name in ['0002.mp4', '0002.jpg', 'combined.mp4']:
+            self.assertIn('dashboard/' + second.name + '/' + name, html)
+            self.assertTrue((second / name).is_file())
+        (second / '0001.jpg').write_bytes(b'broken')
+        third = build(1)
+        self.assertFalse(QImage(str(third / '0001.jpg')).isNull())
 
     def test_all_render_and_late_videos_natural_scene_order(self):
         self.video('c10', 'c10/processed', 'job10')
@@ -86,6 +183,18 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(len(videos), 1)
         self.assertNotEqual(videos[0]['sha256'], sha256(videos[0]['path']))
 
+    def test_deleted_manifest_video_allows_remaining_mov_or_sequence(self):
+        self.video('c039', 'c039/processed', 'job39')
+        base = self.store.root / 'results/c039'
+        (base / 'processed/video.mkv').unlink()
+        mov = base / 'denoised.mov'
+        mov.write_bytes(b'movie')
+        frame = base / 'beauty.000001.png'
+        frame.write_bytes(b'image')
+        self.assertEqual([v['path'] for v in collect_results(self.store)[1]], [mov])
+        mov.unlink()
+        self.assertEqual([v['path'] for v in collect_results(self.store)[1]], [frame])
+
     def test_unverified_results_are_not_imported_as_external(self):
         path = self.store.root / 'results/incomplete/video.mp4'
         path.parent.mkdir(parents=True)
@@ -96,6 +205,9 @@ class DashboardTests(unittest.TestCase):
     def test_external_png_sequence_sorted_number_and_beauty_only(self):
         raw = self.store.root / 'results/c020/raw'
         raw.mkdir(parents=True)
+        master = raw / 'camera/masterLayer/beauty'
+        master.mkdir(parents=True)
+        (master / 'c020_camera_beauty.000002.exr').write_bytes(b'multilayer')
         for name in ('beauty.000010.png', 'beauty.000002.png', 'diffuse.000002.png'):
             (raw / name).write_bytes(b'image')
         atomic_json(raw.parent / 'sequence.json', {'fps': '24000/1001'})
@@ -103,6 +215,85 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(len(videos), 1)
         self.assertEqual([f['frame'] for f in videos[0]['sequence']], [2, 10])
         self.assertEqual(videos[0]['fps'], '24000/1001')
+
+    def test_master_only_per_camera_and_publication(self):
+        base = self.store.root / 'results/c257'
+        for path in ('processed/BG.mov', 'raw/A/BG/beauty/bg.000001.exr',
+                     'raw/B/CH/beauty/ch.000001.png', 'raw/A/masterLayer/emission/e.000001.exr',
+                     'raw/A/masterLayer/beauty/a.000001.exr', 'raw/A/masterLayer/OCIO_PNG/a.000001.png',
+                     'raw/B/masterLayer/beauty/b.000001.exr'):
+            file = base / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(b'image')
+        other = self.store.root / 'results/c258/raw/cam/BG/beauty/bg.000001.png'
+        other.parent.mkdir(parents=True)
+        other.write_bytes(b'image')
+        clips = collect_results(self.store)[1]
+        self.assertEqual([(v['camera'], v['path'].suffix) for v in clips], [('A', '.png'), ('B', '.exr')])
+
+    def test_master_partial_png_reel(self):
+        ffmpeg = Path(__file__).resolve().parents[1] / 'bin/ffmpeg.exe'
+        oiio = Path('C:/Program Files/Autodesk/Arnold/maya2027/bin/oiiotool.exe')
+        if not (ffmpeg.is_file() and oiio.is_file()):
+            self.skipTest('Requires Arnold and FFmpeg')
+        base = self.store.root / 'results/c257/raw/cam/masterLayer'
+        for name in ('beauty/b.000001.exr', 'beauty/b.000002.exr', 'OCIO_PNG/b.000001.png'):
+            path = base / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run([str(oiio), '--pattern', 'constant:color=0.18,0.18,0.18',
+                            '64x64', '3', '-o', str(path)], check=True)
+        clip, = collect_results(self.store)[1]
+        self.assertEqual([f['path'].suffix for f in clip['sequence']], ['.png', '.exr'])
+        result = build_dashboard(self.store, {'ffmpeg': str(ffmpeg)})
+        folder = self.store.root / result['media']
+        self.assertEqual([p.name for p in (folder / 'OCIO_PNG/0001').glob('*.png')], ['b.000002.png'])
+        self.assertTrue((folder / 'combined.mp4').is_file())
+
+    def test_exr_maya_display_and_separate_png_sequence(self):
+        ffmpeg = Path(__file__).resolve().parents[1] / 'bin/ffmpeg.exe'
+        oiio = Path('C:/Program Files/Autodesk/Arnold/maya2027/bin/oiiotool.exe')
+        if not (ffmpeg.is_file() and oiio.is_file()):
+            self.skipTest('Requires farm FFmpeg and Arnold')
+        from PySide6.QtGui import QImage
+        from farm.display_color import display_processor
+        raw = self.store.root / 'results/c134/raw/beauty'
+        raw.mkdir(parents=True)
+        for i in (30, 31):
+            subprocess.run([str(oiio), '--pattern', 'constant:color=0.18,0.18,0.18', '64x64', '3',
+                            '--fill:color=1.5,0.1,0.05', '64x32+0+0',
+                            '-o', str(raw / f'c134_Cam_beauty.{i:06d}.exr')], check=True)
+        result = build_dashboard(self.store, {'ffmpeg': str(ffmpeg)})
+        folder = self.store.root / result['media']
+        pngs = sorted((folder / 'OCIO_PNG/0001').glob('*.png'))
+        self.assertEqual(len(pngs), 2)
+        processor, _ = display_processor(None, {})
+        expected = [round(x * 255) for x in processor.applyRGB([1.5, 0.1, 0.05])]
+        for png in pngs:
+            image = QImage(str(png))
+            self.assertEqual(image.pixelColor(8, 50).getRgb()[:3], (91, 91, 91))
+            self.assertEqual(list(image.pixelColor(8, 8).getRgb()[:3]), expected)
+        self.assertTrue((folder / 'combined.mp4').is_file())
+        self.assertTrue((self.store.root / result['html']).is_file())
+        self.assertEqual(len(collect_results(self.store)[1]), 1)
+        self.assertFalse(list(raw.glob('*.png')))
+
+    def test_exr_uses_recorded_maya_view(self):
+        from farm.display_color import DEFAULT_VIEW, display_processor
+        base = self.store.root / 'results/c134'
+        base.mkdir(parents=True)
+        image = base / 'beauty.000030.exr'
+        image.write_bytes(b'frame')
+        job = {'id': 'job', 'scene_id': 'scene', 'name': 'c134'}
+        with self.store.transaction() as state:
+            state['jobs']['job'] = job
+        view = dict(DEFAULT_VIEW, viewName='Un-tone-mapped', cmEnabled=True)
+        frame = {'frame': 30, 'maya_view': view, 'files': [
+            {'pass': 'beauty', 'path': image.name, 'sha256': sha256(image)}]}
+        atomic_json(base / 'manifest.json', {'verified': True, 'job': job, 'frames': {'one': frame}})
+        video = collect_results(self.store)[1][0]
+        self.assertEqual(video['maya_view'], view)
+        processor, _ = display_processor(video['maya_view'], {})
+        self.assertAlmostEqual(processor.applyRGB([.18] * 3)[0], .461, delta=.002)
 
     def test_existing_movie_prevents_duplicate_raw_sequence(self):
         root = self.store.root / 'results/c020'

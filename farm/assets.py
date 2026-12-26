@@ -192,6 +192,8 @@ def refresh_scene_list(store, pid, config=None, inspect_fn=probe, progress=None,
             info = scene.get("metadata", {})
             cached = (not force and scene.get("metadata_source_stamp") == scene.get("source_stamp")
                       and info.get("inspection") in {"catalog", "full"}
+                      and (not any(l.get("kind") == "setup" for l in info.get("layers", []))
+                           or any(l["name"] == "defaultRenderLayer" for l in info["layers"]))
                       and all(key in info for key in ("ranges", "time_unit", "resolution", "non_default_cameras")))
             if progress:
                 progress({"project": project["name"], "phase": "保存済みシーン情報を確認中" if cached else "Mayaでシーン情報を調査中（1シーン最大60分）",
@@ -565,7 +567,7 @@ def validate_settings(settings, metadata):
             raise ValueError(field + " の選択が不正です")
     if not set(result.get("aovs", [])) <= {x["name"] for x in metadata.get("aovs", [])}:
         raise ValueError("AOVの選択が不正です")
-    result["timeout_minutes"] = float(result.get("timeout_minutes", 30))
+    result["timeout_minutes"] = float(result.get("timeout_minutes", 90))
     result["restart_limit"] = int(result.get("restart_limit", 3))
     if result["timeout_minutes"] <= 0 or result["restart_limit"] < 0:
         raise ValueError("タイムアウトは正数、再起動上限は0以上にしてください")
@@ -709,6 +711,14 @@ def stored_job_metadata(scene):
         raise ValueError("シーン情報がありません。「更新を確認」を実行してください")
     info.setdefault("layers", [{"name": "defaultRenderLayer", "enabled": True, "kind": "legacy"}])
     info.setdefault("aovs", [])
+    # Older Render Setup catalogs omitted the scene layer. Offer it without
+    # silently adding an extra render to previously saved job defaults.
+    if (any(l.get("kind") == "setup" for l in info["layers"])
+            and not any(l["name"] == "defaultRenderLayer" for l in info["layers"])):
+        info["layers"].insert(0, {"name": "defaultRenderLayer", "enabled": False, "kind": "setup"})
+        for aov in info["aovs"]:
+            if "layers" in aov and "defaultRenderLayer" not in aov["layers"]:
+                aov["layers"].append("defaultRenderLayer")
     for aov in info["aovs"]:
         aov.setdefault("layers", [l["name"] for l in info["layers"]])
     defaults = {"format": "png", "device": "CPU", "aa": 3, "adaptive": False, "oidn": "scene",

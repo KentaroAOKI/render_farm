@@ -13,10 +13,11 @@ import threading
 from .assets import probe, stored_job_metadata, project_path_mappings
 from .common import (FileLock, atomic_json, command_flags, digest, inside, installations,
                      machine_id, read_json, runtime_env, sha256, worker_dir, maya_env, DosAlias)
-from .images import verify_record
+from .display_color import publish_master_pngs
+from .images import VALIDATION_SECONDS
 from .process import ProcessGroup, terminate_owned
 from .store import Store, ACTIVE, OwnershipLostError
-from .results import result_path
+from .results import organize_raw, result_path, scene_name
 
 
 class Watchdog:
@@ -26,13 +27,19 @@ class Watchdog:
         self.key, self.since = None, None
 
     def expired(self, status):
-        if status.get("state") != "rendering":
+        state = status.get("state")
+        if state == "validating" and status.get("validation_file"):
+            key = (state, status.get("attempt"), status["validation_file"], status["validation_done"])
+            limit = VALIDATION_SECONDS
+        elif state == "rendering":
+            key = (state, status.get("attempt"), status.get("unit"))
+            limit = self.seconds
+        else:
             self.key, self.since = None, None
             return False
-        key = (status.get("attempt"), status.get("unit"))
         if self.key != key:
             self.key, self.since = key, self.clock()
-        return self.clock() - self.since >= self.seconds
+        return self.clock() - self.since >= limit
 
 
 def worker_config(root):
@@ -46,7 +53,7 @@ def worker_config(root):
         config["ffmpeg"] = str(root / "bin/ffmpeg.exe")
     repo = root / "tools/fastdvdnet"
     candidates = list((root / "bin/WinPython").glob("*/python/python.exe"))
-    if (repo / "models.py").is_file() and (repo / "fastdvdnet.py").is_file() and (repo / "model.pth").is_file():
+    if repo.is_dir() and (repo / "models.py").is_file() and (repo / "fastdvdnet.py").is_file() and (repo / "model.pth").is_file():
         if not config.get("fastdvdnet_repo"):
             config["fastdvdnet_repo"] = str(repo)
         if not config.get("fastdvdnet_model"):
@@ -86,7 +93,17 @@ def diagnose(root, config=None):
     return result, errors
 
 
-def publication(store, job, work):
+def retry_permission(operation, *args):
+    # Retry only the failed operation. A read lock must not cause a second copy.
+    for delay in (1, 2, 4):
+        try:
+            return operation(*args)
+        except PermissionError:
+            time.sleep(delay)
+    return operation(*args)
+
+
+def publication(store, job, work, config=None):
     frames = read_json(work / "frames.json", {})
     settings = job["settings"]
     expected = len(settings["layers"]) * len(settings["cameras"]) * len(range(settings["start"], settings["end"] + 1, settings["step"]))
@@ -100,22 +117,42 @@ def publication(store, job, work):
     for key, record in frames.items():
         if (record.get("layer"), record.get("camera"), record.get("frame")) != expected_units[key] or record.get("signature") != job["signature"]:
             raise ValueError("フレームのジョブ識別情報が一致しません")
-        verify_record(work, record)
-    current_record = store.read()["jobs"][job["id"]]
+    state = store.read()
+    current_record = state["jobs"][job["id"]]
+    scene = scene_name(state, current_record)
+    sources = organize_raw(frames, settings, scene)
     manifest = {"schema": 1, "job": {k: v for k, v in current_record.items() if k != "token"}, "frames": frames,
                 "post": read_json(work / "post_manifest.json", {}), "verified": True}
-    version = digest([job["signature"], frames, manifest["post"]])
     staging = inside(store.root, "staging/" + job["id"] + "_" + uuid.uuid4().hex[:16])
     staging.mkdir(parents=True)
     records = [f for frame in frames.values() for f in frame["files"]]
     records += manifest["post"].get("files", [])
     for file in records:
-        source = inside(work, file["path"])
+        source = inside(work, sources.get(file["path"], file["path"]))
         target = inside(staging, file["path"])
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source, target)
-        if sha256(target) != file["sha256"]:
+        # Verify the staged copy directly against the render checkpoint.
+        retry_permission(shutil.copyfile, source, target)
+        if retry_permission(sha256, target) != file["sha256"]:
             raise ValueError("公開先コピーのハッシュが一致しません")
+    store.owned(job["id"], job["token"])
+    # Keep the manifest schema for readers of older publications.
+    manifest["multiLayer"] = []
+    next_check = 0.0
+
+    def check_control():
+        nonlocal next_check
+        if time.monotonic() < next_check:
+            return
+        if store.owned(job["id"], job["token"]).get("control"):
+            raise InterruptedError("OCIO変換中に停止要求を受けました")
+        next_check = time.monotonic() + 3
+
+    manifest["ocio_png"] = publish_master_pngs(staging, frames, work,
+                                              config if config is not None else worker_config(store.root),
+                                              check_control)
+    records.extend(manifest["ocio_png"])
+    version = digest([job["signature"], frames, manifest["post"], manifest["multiLayer"], manifest["ocio_png"]])
     if (work / "logs").exists():
         shutil.copytree(work / "logs", staging / "logs")
     atomic_json(staging / "manifest.json", manifest)
@@ -149,7 +186,7 @@ def publication(store, job, work):
 
 
 class Supervisor:
-    def __init__(self, root, poll=2, launch=None):
+    def __init__(self, root, poll=5, launch=None):
         self.store = Store(root)
         self.root = self.store.root
         self.worker = machine_id()
@@ -158,6 +195,14 @@ class Supervisor:
         self.launch_override = launch
         self.config = worker_config(root)
         self.stopfile = self.directory / "worker_control.json"
+        self.store.on_wait = self.wait_for_state
+
+    def wait_for_state(self):
+        # No queue transaction from this callback: the lock is already busy.
+        if self.stopping():
+            return False
+        self.store.report_wait(self.worker)
+        return True
 
     def stopping(self):
         return bool(read_json(self.stopfile, {}).get("stop"))
@@ -174,14 +219,15 @@ class Supervisor:
             last_signature = None
             try:
                 while not self.stopping():
-                    state = self.store.read()
+                    queue = self.store.queue()
                     fresh_config = worker_config(self.root)
                     config_changed = fresh_config != self.config
                     self.config = fresh_config
-                    pending_signature = digest(sorted((j["maya_version"], j.get("maya_version_required", True),
-                                                       sorted(j.get("plugin_versions", j["plugins"]).items()),
-                                                       sorted(j["settings"].get("post", {}).items()), str(j["settings"].get("device", "")))
-                                                      for j in state["jobs"].values() if j["state"] == "pending"))
+                    pending_signature = sorted(
+                        (j["maya_version"], j.get("maya_version_required", True),
+                         sorted(j.get("plugin_versions", j["plugins"]).items()),
+                         sorted(j["settings"].get("post", {}).items()), str(j["settings"].get("device", "")))
+                        for j in queue.values() if j["state"] == "pending")
                     if config_changed or (last_signature is not None and pending_signature != last_signature):
                         self.store.worker_status(self.worker, state="diagnosing", job=None, pid=os.getpid())
                         caps, errors = diagnose(self.root, self.config)
@@ -189,11 +235,12 @@ class Supervisor:
                     last_signature = pending_signature
                     # Only the same machine may automatically resume its orphaned claim.
                     # Kill-on-close job objects ensure its old Maya did not survive the supervisor.
-                    job = next((copy.deepcopy(j) for j in state["jobs"].values() if j.get("owner") == self.worker and j["state"] in ACTIVE), None)
+                    job = next((copy.deepcopy(j) for j in queue.values() if j.get("owner") == self.worker and j["state"] in ACTIVE), None)
                     if job and job["maya_version"] not in caps:
                         self.store.worker_status(self.worker, state="error", error="所有中ジョブのMaya環境がありません")
                         break
-                    job = job or self.store.claim(self.worker, caps)
+                    if not job and pending_signature:
+                        job = self.store.claim(self.worker, caps)
                     if job:
                         self.store.worker_status(self.worker, state="working", job=job["id"])
                         with FileLock(self.root / "data" / ("run_" + job["id"] + ".lock"), timeout=0):
@@ -341,7 +388,7 @@ class Supervisor:
             process_outputs(self.root, work, job, self.config,
                             lambda: self.store.heartbeat(job["id"], job["token"], state="postprocessing") or self.stopping())
             self.store.heartbeat(job["id"], job["token"], state="publishing")
-            publication(self.store, job, work)
+            publication(self.store, job, work, self.config)
         except InterruptedError:
             self.store.finish(job["id"], job["token"], "paused")
         except OSError:
@@ -365,7 +412,7 @@ class Supervisor:
                     status = {"state": "opening"}
                 phase = status.get("state", "opening")
                 control = self.store.heartbeat(job["id"], job["token"],
-                    state=phase if phase in ACTIVE else "rendering", completed=status.get("completed", 0),
+                    state=phase if phase in ACTIVE else "rendering", completed=status.get("completed", job.get("completed", 0)),
                     total=status.get("total", job.get("total", 0)), unit=status.get("unit"), elapsed=time.monotonic() - start,
                     maya_pid=proc.pid, restarts=restarts, loading_started=status.get("loading_started"),
                     loading_seconds=status.get("loading_seconds"), max_frame_seconds=status.get("max_frame_seconds"))
@@ -377,7 +424,7 @@ class Supervisor:
                     if control == "delete" and time.monotonic() - stop_since >= 5:
                         group.stop()
                         return "paused", None
-                    if phase in {"opening", "waiting_io"} and time.monotonic() - stop_since >= 5:
+                    if phase in {"opening", "validating", "waiting_io"} and time.monotonic() - stop_since >= 5:
                         group.stop()
                         return "paused", None
                 if phase == "error":
@@ -390,6 +437,8 @@ class Supervisor:
                     return ("paused" if phase == "paused" or control or self.stopping() else "complete"), None
                 if watchdog.expired(status):
                     group.stop()
+                    if phase == "validating" and stop_since is None:
+                        raise RuntimeError(f"再検証が{VALIDATION_SECONDS}秒でタイムアウトしました: {status['validation_file']}")
                     return ("paused", None) if stop_since else ("timeout", status.get("unit", "unknown"))
                 if proc.poll() is not None:
                     final_status = read_json(work / "maya_status.json", {})
