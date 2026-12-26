@@ -5,6 +5,9 @@ import copy
 from pathlib import Path
 import time
 import uuid
+import threading
+
+from .sections import Sections, PROGRESS
 
 from .common import FileLock, atomic_json, read_json, inside, digest
 
@@ -21,27 +24,123 @@ class Store:
         self.root = Path(root).resolve()
         self.path = self.root / "data/state.json"
         self.lockpath = self.root / "data/state.lock"
-        with FileLock(self.lockpath):
-            if not self.path.exists():
-                atomic_json(self.path, {"schema": 1, "farm_id": uuid.uuid4().hex, "revision": 0,
-                    "settings": {"timeout_minutes": 30, "restart_limit": 3, "scan_seconds": 30},
-                    "projects": {}, "scenes": {}, "jobs": {}, "workers": {}})
+        self.sections = Sections(self.path)
+        self.on_wait = None
+        self._pulse_lock = threading.Lock()
+        if not self.path.exists():
+            with self._lock():
+                if not self.path.exists():
+                    self.sections.commit({"schema": 1, "farm_id": uuid.uuid4().hex, "revision": 0,
+                        "settings": {"timeout_minutes": 90, "restart_limit": 3, "scan_seconds": 30},
+                        "projects": {}, "scenes": {}, "jobs": {}, "workers": {}})
+
+    @contextmanager
+    def _lock(self):
+        # Only retry acquisition, never replay a transaction that has already run.
+        start = time.monotonic()
+        while True:
+            lock = FileLock(self.lockpath, timeout=60)
+            try:
+                lock.__enter__()
+                break
+            except TimeoutError:
+                if self.on_wait is None or not self.on_wait():
+                    raise
+        acquired = time.monotonic()
+        try:
+            yield
+        finally:
+            lock.__exit__()
+            released = time.monotonic()
+            if released - start >= 5:
+                # Diagnostics must never turn a successful commit into a failure.
+                try:
+                    import os
+                    import socket
+                    log = self.path.parent / ("state_lock_" + socket.gethostname() + ".log")
+                    with log.open("a", encoding="utf8") as out:
+                        out.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} pid={os.getpid()} "
+                                  f"wait={acquired-start:.3f}s held={released-acquired:.3f}s\n")
+                except OSError:
+                    pass
+
+    def _document(self):
+        doc = read_json(self.path)
+        if doc is None:
+            raise FileNotFoundError(str(self.path))
+        if doc.get("schema") not in (1, 2):
+            raise ValueError("未対応または破損した状態ファイルです")
+        return doc
+
+    def migrate(self):
+        with self._lock():
+            state = self._document()
+            if state["schema"] == 2:
+                return False
+            if any(j["state"] in ACTIVE for j in state["jobs"].values()) or any(
+                    w.get("state") != "stopped" for w in state["workers"].values()):
+                raise RuntimeError("全ワーカーを停止してから移行してください")
+            for worker, record in state["workers"].items():
+                path = self.sections.worker_path(worker)
+                if path.exists() and read_json(path) != record:
+                    raise RuntimeError(f"既存のPC稼働情報と一致しません: {worker}")
+                atomic_json(path, record)
+            self.sections.commit(state)
+            return True
+
+    def _snapshot(self, queue_only=False):
+        for attempt in range(4):
+            doc = self._document()
+            if doc["schema"] == 1:
+                return doc
+            try:
+                if queue_only:
+                    return {"schema": 2, "jobs": self.sections.load(doc, "queue"), "workers": doc["meta"]["workers"]}
+                return self.sections.live(self.sections.unpack(doc))
+            except FileNotFoundError:
+                if attempt == 3 or self._document() == doc:
+                    raise
 
     def read(self):
-        state = read_json(self.path)
-        if state is None:
-            raise FileNotFoundError(str(self.path))
-        if state.get("schema") != 1:
-            raise ValueError("未対応または破損した状態ファイルです")
-        return state
+        return self._snapshot()
+
+    def queue(self):
+        snapshot = self._snapshot(queue_only=True)
+        jobs = copy.deepcopy(snapshot["jobs"])
+        if snapshot["schema"] == 2:
+            for job in jobs.values():
+                self.sections.overlay(job)
+        return jobs
 
     @contextmanager
     def transaction(self):
-        with FileLock(self.lockpath):
-            state = self.read()
+        with self._lock():
+            doc = self._document()
+            split = doc["schema"] == 2
+            state = self.sections.live(self.sections.unpack(doc)) if split else doc
+            before = copy.deepcopy(state)
             yield state
+            if before == state:
+                return
             state["revision"] += 1
-            atomic_json(self.path, state)
+            if not split:
+                atomic_json(self.path, state)
+                return
+            # Pulses belong to their own writers. Fold final progress into a paused
+            # or finished job but do not copy unrelated live data on every edit.
+            base = self.sections.unpack(doc)
+            for key in ("workers", "jobs"):
+                for name, item in state[key].items():
+                    if name in base[key] and item == before[key][name]:
+                        state[key][name] = base[key][name]
+            self.sections.commit(state, doc)
+            # Token-scoped progress is obsolete only after the terminal commit.
+            for jid, old in before["jobs"].items():
+                if old.get("token") and state["jobs"].get(jid, {}).get("token") != old["token"]:
+                    try:
+                        self.sections.progress_path(old).unlink(missing_ok=True)
+                    except (OSError, ValueError):
+                        pass
 
     def add_project(self, path, version, name=None, extras=None):
         from .common import SUPPORTED
@@ -185,24 +284,38 @@ class Store:
         return None
 
     def owned(self, jid, token):
-        job = self.read()["jobs"][jid]
-        if not token or job.get("token") != token or job["state"] not in ACTIVE:
+        snapshot = self._snapshot(queue_only=True)
+        job = snapshot["jobs"].get(jid)
+        if not token or not job or job.get("token") != token or job["state"] not in ACTIVE:
             raise OwnershipLostError("ジョブの所有権が無効です")
-        return job
+        return self.sections.overlay(copy.deepcopy(job)) if snapshot["schema"] == 2 else job
 
     def heartbeat(self, jid, token, **values):
+        if "state" in values and values["state"] not in ACTIVE:
+            raise ValueError("非アクティブ状態にはfinishを使用してください")
+        snapshot = self._snapshot(queue_only=True)
+        if snapshot["schema"] == 2:
+            job = snapshot["jobs"].get(jid)
+            if not token or not job or job.get("token") != token or job["state"] not in ACTIVE:
+                raise OwnershipLostError("ジョブの所有権が無効です")
+            # A late write from an expired claim cannot overwrite its successor.
+            # The keepalive thread never touches the progress file.
+            if values:
+                path = self.sections.progress_path(job)
+                fields = read_json(path, {})
+                fields.update({k: v for k, v in values.items() if k in PROGRESS}, updated=time.time())
+                atomic_json(path, fields)
+            worker = job.get("owner")
+            if worker in snapshot["workers"]:
+                self._pulse(worker, state="working", job=jid)
+            return job.get("control")
         with self.transaction() as s:
             job = s["jobs"][jid]
             if not token or job.get("token") != token or job["state"] not in ACTIVE:
                 raise OwnershipLostError("ジョブの所有権が無効です")
-            if "state" in values and values["state"] not in ACTIVE:
-                raise ValueError("非アクティブ状態にはfinishを使用してください")
-            allowed = {"state", "completed", "total", "unit", "elapsed", "work", "error", "restarts", "maya_pid", "attempt"}
-            job.update({k: v for k, v in values.items() if k in allowed})
-            job["updated"] = time.time()
+            job.update({k: v for k, v in values.items() if k in PROGRESS}, updated=time.time())
             if job.get("owner") in s["workers"]:
                 s["workers"][job["owner"]].update(updated=time.time(), state="working", job=jid)
-            # Progress does not change the operator-command revision.
             return job.get("control")
 
     def finish(self, jid, token, state, error=None, publication=None):
@@ -275,6 +388,26 @@ class Store:
             job["events"].append({"time": time.time(), "message": "後処理設定を変更", "before": old, "after": dict(options)})
             return copy.deepcopy(job)
 
+    def update_job_timeout(self, jid, minutes, expected_revision):
+        """Change an inactive job's frame watchdog without discarding checkpoints."""
+        import math
+        minutes = float(minutes)
+        if not math.isfinite(minutes) or minutes <= 0:
+            raise ValueError("タイムアウトは正数で指定してください")
+        with self.transaction() as s:
+            job = s["jobs"][jid]
+            if job["revision"] != expected_revision:
+                raise ValueError("他の操作で変更されました。一覧を更新してください")
+            if job["state"] not in {"pending", "held", "paused", "failed"}:
+                raise ValueError("待機・保留・停止・エラーのジョブだけ変更できます")
+            before = job["settings"]["timeout_minutes"]
+            job["settings"]["timeout_minutes"] = minutes
+            now = time.time()
+            job["revision"] += 1
+            job["updated"] = now
+            job["events"].append({"time": now, "message": "画像生成タイムアウトを変更", "before": before, "after": minutes})
+            return copy.deepcopy(job)
+
     def update_job_range(self, jid, start, end, expected_revision):
         """Change the range of an untouched pending job without replacing its ID."""
         from .assets import stored_job_metadata, validate_settings
@@ -306,6 +439,24 @@ class Store:
         with self.transaction() as s:
             s["jobs"][jid]["events"].append({"time": time.time(), "message": message})
 
+    def report_wait(self, worker):
+        self._pulse(worker, lock_wait=True)
+
+    def _pulse(self, worker, **values):
+        with self._pulse_lock:
+            path = self.sections.worker_path(worker)
+            record = read_json(path, {})
+            record.pop("lock_wait", None)
+            record.update(values, updated=time.time())
+            atomic_json(path, record)
+
     def worker_status(self, worker, **values):
+        doc = self._document()
+        if doc["schema"] == 2:
+            if worker not in doc["meta"]["workers"]:
+                with self.transaction() as s:
+                    s["workers"].setdefault(worker, {})
+            self._pulse(worker, **values)
+            return
         with self.transaction() as s:
             s["workers"].setdefault(worker, {}).update(values, updated=time.time())

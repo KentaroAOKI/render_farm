@@ -6,15 +6,16 @@ import subprocess
 import time
 
 from .common import command_flags, inside, sha256, digest, read_json, atomic_json
+from .results import image_prefix
 
 
-def image_info(path, oiio):
+def image_info(path, oiio, *, timeout=180):
     path = Path(path)
     if not oiio or not Path(oiio).is_file():
         raise RuntimeError("Arnold付属oiiotool.exeが必要です")
     result = subprocess.run([str(oiio), "--info", "-v", "--stats", path.name], cwd=path.parent,
                             capture_output=True, text=True, encoding="utf-8", errors="replace",
-                            timeout=180, **command_flags())
+                            timeout=timeout, **command_flags())
     if result.returncode or "error" in result.stderr.lower():
         raise ValueError("画像を読み込めません: " + str(path) + "\n" + result.stderr)
     dimensions = re.search(r"(\d+)\s*x\s*(\d+),\s*(\d+)\s*channel", result.stdout)
@@ -24,6 +25,58 @@ def image_info(path, oiio):
     return {"width": int(dimensions[1]), "height": int(dimensions[2]),
             "channels": [s.strip() for s in channels[1].split(",")], "bytes": path.stat().st_size,
             "sha256": sha256(path)}
+
+
+def publish_multi_layer(directory, frames, layers, oiio, scene):
+    """Pack each camera/frame/pass separately, with one EXR layer per Maya layer."""
+    layers = [name for name in layers if name != "defaultRenderLayer"]
+    if not layers:
+        return []
+    groups = {}
+    for record in frames.values():
+        if record["layer"] not in layers:
+            continue
+        key = (record["camera"], record["frame"])
+        groups.setdefault(key, {})[record["layer"]] = record["files"]
+    outputs = []
+    for (camera, number), by_layer in groups.items():
+        first = by_layer[layers[0]][0]
+        camera_dir = Path(first["path"]).parents[2]
+        basename = image_prefix(scene, camera_dir.name)
+        passes = {}
+        for layer in layers:
+            for file in by_layer[layer]:
+                path = Path(file["path"])
+                stem = path.stem.rsplit(".", 1)[0].removeprefix(basename)
+                passes.setdefault((path.parent.name, stem), []).append((layer, file))
+        for (folder, stem), inputs in passes.items():
+            relative = camera_dir / "multiLayer" / folder / f"{basename}{stem}.{number:06d}.exr"
+            outputs.append(_pack_pass(directory, relative, inputs, oiio, camera, number))
+    return outputs
+
+
+def _pack_pass(directory, relative, inputs, oiio, camera, number):
+    first = inputs[0][1]
+    target = inside(directory, relative)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    command = [str(oiio), "--metamerge", "--no-history"]
+    expected = set()
+    for layer, file in inputs:
+        prefix = Path(file["path"]).parent.parent.name
+        names = [prefix + "." + ch for ch in file["channels"]]
+        if expected.intersection(names):
+            raise ValueError("EXRのチャンネル名が重複しています: " + prefix)
+        command.extend([file["path"], "--chnames", ",".join(names)])
+        if expected:
+            command.append("--chappend")
+        expected.update(names)
+    command.extend(["-d", "float", "--compression", "zip", "-o", relative.as_posix()])
+    subprocess.run(command, cwd=directory, check=True, timeout=600, **command_flags())
+    info = image_info(target, oiio)
+    if set(info["channels"]) != expected or (info["width"], info["height"]) != (first["width"], first["height"]):
+        raise ValueError("multiLayer EXRのチャンネルまたは画像寸法が一致しません: " + str(target))
+    return {**info, "path": relative.as_posix(), "camera": camera, "frame": number,
+            "pass": first.get("pass", "beauty"), "layers": [layer for layer, _ in inputs]}
 
 
 def collect_outputs(directory, settings, aovs, oiio, frame=None):
@@ -170,12 +223,19 @@ def flatten_outputs(work, directory, files, layer, camera, unit):
     return result
 
 
+VALIDATION_SECONDS = 300
+
+
+def verify_file(work, file, oiio=None):
+    path = inside(work, file["path"])
+    # image_info already hashes the image after decoding it.
+    info = image_info(path, oiio, timeout=VALIDATION_SECONDS) if oiio else {"sha256": sha256(path)}
+    if info["sha256"] != file["sha256"]:
+        raise ValueError("途中画像が破損しています: " + str(path))
+    if oiio and any(info[k] != file[k] for k in ("width", "height", "channels")):
+        raise ValueError("画像情報が記録と一致しません")
+
+
 def verify_record(work, record, oiio=None):
     for file in record["files"]:
-        path = inside(work, file["path"])
-        if sha256(path) != file["sha256"]:
-            raise ValueError("途中画像が破損しています: " + str(path))
-        if oiio:
-            info = image_info(path, oiio)
-            if any(info[k] != file[k] for k in ("width", "height", "channels")):
-                raise ValueError("画像情報が記録と一致しません")
+        verify_file(work, file, oiio)

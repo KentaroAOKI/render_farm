@@ -1,4 +1,5 @@
 import unittest
+from farm.store import Store
 from unittest.mock import patch
 import test_core as fixtures
 from farm.package import export_package
@@ -73,7 +74,7 @@ class PackageProgressTests(unittest.TestCase):
         report_index = next(i for i, event in enumerate(events) if event.get("mappings"))
         copy_index = next(i for i, event in enumerate(events) if event.get("phase") == "ツールをコピー中")
         self.assertLess(report_index, copy_index)
-        packaged = read_json(destination / "data/state.json")
+        packaged = Store(destination).read()
         project = next(iter(packaged["projects"].values()))
         portable = project["portable"]
         self.assertTrue(any(source == old_root for source, _ in portable["mappings"]))
@@ -120,5 +121,5 @@ class PackageProgressTests(unittest.TestCase):
         original = fixture.project / "scenes/a.ma"
         exported = next((destination / "projects").glob("*/project/scenes/a.ma"))
         self.assertEqual(sha256(original), sha256(exported))
-        target_jobs = read_json(destination / "data/state.json")["jobs"]
+        target_jobs = Store(destination).read()["jobs"]
         self.assertTrue(all(job["state"] == "pending" for job in target_jobs.values()))

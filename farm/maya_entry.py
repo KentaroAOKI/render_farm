@@ -27,7 +27,8 @@ def layers():
     setup = rs.instance()
     found = setup.getRenderLayers()
     if found:
-        return [{"name": layer.name(), "enabled": bool(layer.isRenderable()), "kind": "setup"} for layer in found]
+        return [{"name": layer.name(), "enabled": bool(layer.isRenderable()), "kind": "setup"}
+                for layer in [setup.getDefaultRenderLayer(), *found]]
     return [{"name": node, "enabled": bool(cmds.getAttr(node + ".renderable")), "kind": "legacy"}
             for node in cmds.ls(type="renderLayer") or [] if ":" not in node]
 
@@ -35,9 +36,13 @@ def layers():
 def activate_layer(name):
     import maya.cmds as cmds
     import maya.app.renderSetup.model.renderSetup as rs
-    for layer in rs.instance().getRenderLayers():
+    setup = rs.instance()
+    if name == "defaultRenderLayer" and setup.getRenderLayers():
+        setup.switchToLayer(setup.getDefaultRenderLayer())
+        return
+    for layer in setup.getRenderLayers():
         if layer.name() == name:
-            rs.instance().switchToLayer(layer)
+            setup.switchToLayer(layer)
             return
     cmds.editRenderLayerGlobals(currentRenderLayer=name)
 
@@ -358,13 +363,13 @@ def mapped_path(value, request):
 def open_scene(request):
     import maya.cmds as cmds
     if request.get("job") or request.get("mappings"):
-        # Match the existing MUR renderer's stable DG mode when evaluating complex rigs.
+        # Use DG evaluation for complex rigs during rendering and path remapping.
         cmds.evaluationManager(mode="off")
     if not request.get("sources") and not request.get("portable"):
         options = {"loadReferenceDepth": "none"} if request.get("lightweight") else {}
         cmds.file(request["scene"], open=True, force=True, prompt=False, executeScriptNodes=False, **options)
         if request.get("mappings") and not request.get("lightweight"):
-            # Native full loading evaluates the complete rig graph, matching the MUR renderer.
+            # Full scene loading evaluates the complete rig graph before remapping.
             # Replace only references that still resolved to an old existing project copy.
             for node in cmds.ls(type="reference") or []:
                 if node == "sharedReferenceNode" or node.rsplit(":", 1)[-1].startswith("_UNKNOWN_REF_NODE_"):
@@ -541,9 +546,56 @@ class RenderSession:
 
     def guard(self):
         from farm.store import Store
-        job = Store(self.request["root"]).owned(self.request["job"]["id"], self.request["job"]["token"])
+        if not hasattr(self, "_store"):
+            self._store = Store(self.request["root"])
+        job = self._store.owned(self.request["job"]["id"], self.request["job"]["token"])
         command = read_json(self.work / "control.json", {})
         return not (job.get("control") or command.get("stop"))
+
+    def validate_checkpoints(self):
+        from farm.images import verify_file
+        total = sum(len(record["files"]) for record in self.frames.values())
+        done = 0
+        expected_units = {digest(unit)[:24]: unit for unit in self.units}
+        for key, record in list(self.frames.items()):
+            if record.get("signature") != self.request["job"]["signature"]:
+                raise RuntimeError("既存フレームのジョブ設定が一致しません")
+            if key not in expected_units or (record.get("layer"), record.get("camera"), record.get("frame")) != expected_units[key]:
+                raise RuntimeError("既存フレームのカメラ・レイヤー・フレームが一致しません")
+            for index, file in enumerate(record["files"]):
+                if read_json(self.work / "control.json", {}).get("stop"):
+                    return False
+                self.status("validating", phase="再検証中", validation_done=done,
+                            validation_total=total, validation_file=file["path"])
+                try:
+                    verify_file(self.work, file, self.request["oiiotool"])
+                except (ValueError, FileNotFoundError):
+                    # Remaining passes in this damaged unit will be regenerated.
+                    total -= len(record["files"]) - index
+                    break
+                done += 1
+            else:
+                continue
+            # Keep evidence of damaged output and regenerate only this unit.
+            from farm.common import inside
+            target = self.work / "quarantine" / (key + "_invalid_" + str(time.time_ns()))
+            for file in record["files"]:
+                source = inside(self.work, file["path"])
+                if source.exists():
+                    quarantine = target / file["path"]
+                    quarantine.parent.mkdir(parents=True, exist_ok=True)
+                    source.rename(quarantine)
+            del self.frames[key]
+        if done:
+            self.status("validating", phase="検証記録を保存中", validation_done=done,
+                        validation_total=total)
+        atomic_json(self.checkpoint_path, self.frames)
+        if any(Path(file["path"]).parent != Path("raw") for record in self.frames.values() for file in record["files"]):
+            from farm.images import migrate_raw_checkpoint
+            report = migrate_raw_checkpoint(self.work)
+            self.frames = read_json(self.checkpoint_path, {})
+            print("旧raw画像を移行: " + str(report["moved"]) + "件", flush=True)
+        return True
 
     def begin(self):
         from PySide6.QtCore import QTimer
@@ -571,34 +623,8 @@ class RenderSession:
             open_scene(self.request)
             self.loading_seconds = time.monotonic() - loading_start
             cmds.evaluationManager(mode="off")
-            self.status("opening", phase="再開記録を確認中")
-            # Validate checkpoints by content, not merely filename or frame count.
-            from farm.images import verify_record
-            expected_units = {digest(unit)[:24]: unit for unit in self.units}
-            for key, record in list(self.frames.items()):
-                if record.get("signature") != self.request["job"]["signature"]:
-                    raise RuntimeError("既存フレームのジョブ設定が一致しません")
-                if key not in expected_units or (record.get("layer"), record.get("camera"), record.get("frame")) != expected_units[key]:
-                    raise RuntimeError("既存フレームのカメラ・レイヤー・フレームが一致しません")
-                try:
-                    verify_record(self.work, record, self.request["oiiotool"])
-                except (ValueError, FileNotFoundError):
-                    # Keep evidence of damaged output and regenerate only this unit.
-                    from farm.common import inside
-                    target = self.work / "quarantine" / (key + "_invalid_" + str(time.time_ns()))
-                    for file in record["files"]:
-                        source = inside(self.work, file["path"])
-                        if source.exists():
-                            quarantine = target / file["path"]
-                            quarantine.parent.mkdir(parents=True, exist_ok=True)
-                            source.rename(quarantine)
-                    del self.frames[key]
-            atomic_json(self.checkpoint_path, self.frames)
-            if any(Path(file["path"]).parent != Path("raw") for record in self.frames.values() for file in record["files"]):
-                from farm.images import migrate_raw_checkpoint
-                report = migrate_raw_checkpoint(self.work)
-                self.frames = read_json(self.checkpoint_path, {})
-                print("旧raw画像を移行: " + str(report["moved"]) + "件", flush=True)
+            if not self.validate_checkpoints():
+                return self.quit("paused")
             QTimer.singleShot(0, self.next_frame)
         except Exception:
             self.fail()
@@ -698,9 +724,15 @@ class RenderSession:
             from farm.images import collect_outputs, flatten_outputs
             files = collect_outputs(unitdir, self.settings, aovs, self.request["oiiotool"], frame=frame)
             files = flatten_outputs(self.work, unitdir, files, layer, camera, key)
+            if any(f["pass"] == "beauty" and f["path"].lower().endswith(".exr") for f in files):
+                view = {key_: cmds.colorManagementPrefs(q=True, **{key_: True}) for key_ in
+                        ("cmEnabled", "configFilePath", "renderingSpaceName", "displayName", "viewName")}
+                view["maya_version"] = self.request["job"]["maya_version"]
+            else:
+                view = None
             record = {"unit": key, "layer": layer, "camera": camera, "frame": frame,
                       "seconds": time.monotonic() - start, "signature": self.request["job"]["signature"],
-                      "files": files}
+                      "files": files, **({"maya_view": view} if view else {})}
             self.frames[key] = record
             atomic_json(self.checkpoint_path, self.frames)
             self.status("between_frames", unit=key)

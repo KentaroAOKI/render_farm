@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -15,7 +16,7 @@ from .assets import enqueue, refresh_scene_list as refresh_project, validate_set
 from .common import FileLock, atomic_json, command_flags, installations, read_json, runtime_env, worker_dir, machine_id, python_command, inside
 from .store import Store, ACTIVE
 from .worker import diagnose, worker_config
-from .metrics import display_metrics, worker_unresponsive
+from .metrics import display_metrics, progress_counts, worker_unresponsive
 from .late_post import published_groups, run_late_postprocess
 
 LABELS = {"unrendered": "未レンダリング", "updated": "更新あり・未レンダリング", "queued": "キュー投入済み",
@@ -137,7 +138,7 @@ class JobDialog(W.QDialog):
         self.range_source.currentIndexChanged.connect(select_range)
         timeout = W.QDoubleSpinBox()
         timeout.setRange(.1, 100000)
-        timeout.setValue(float(settings.get("timeout_minutes", 30)))
+        timeout.setValue(float(settings.get("timeout_minutes", 90)))
         self.fields["timeout_minutes"] = timeout
         form.addRow("画像生成タイムアウト（分）", timeout)
         fps = W.QLineEdit(str(settings["fps"]))
@@ -161,6 +162,8 @@ class JobDialog(W.QDialog):
             checklist = W.QListWidget()
             for item in self.metadata.get(key, []):
                 label_text = item["name"]
+                if key == "layers" and item["name"] == "defaultRenderLayer":
+                    label_text = "masterLayer（defaultRenderLayer・シーン全体）"
                 if key == "cameras":
                     label_text += " / renderable=" + str(item.get("renderable", item.get("enabled", False)))
                     if item.get("default"):
@@ -168,7 +171,13 @@ class JobDialog(W.QDialog):
                 entry = W.QListWidgetItem(label_text)
                 entry.setData(QtCore.Qt.UserRole, item["name"])
                 entry.setFlags(entry.flags() | QtCore.Qt.ItemIsUserCheckable)
-                entry.setCheckState(QtCore.Qt.Checked if item["name"] in settings.get(key, []) else QtCore.Qt.Unchecked)
+                if key == "cameras":
+                    camera_name = item.get("transform", item["name"]).rsplit("|", 1)[-1].rsplit(":", 1)[-1].casefold()
+                    checked = (item.get("renderable", item.get("enabled", False))
+                               and re.fullmatch(r"(?:front|persp|side|top)\d*(?:shape\d*)?", camera_name) is None)
+                else:
+                    checked = item["name"] in settings.get(key, [])
+                entry.setCheckState(QtCore.Qt.Checked if checked else QtCore.Qt.Unchecked)
                 checklist.addItem(entry)
             self.fields[key] = checklist
             tabs.addTab(checklist, label)
@@ -179,7 +188,7 @@ class JobDialog(W.QDialog):
         self.denoise = W.QCheckBox("FastDVDnet sigma 10（PNGのみ・追加環境が必要）")
         layout.addWidget(self.video)
         layout.addWidget(self.denoise)
-        preset = W.QPushButton("参照プリセット：GPU / AA6 / OIDN / FastDVDnet / FFV1")
+        preset = W.QPushButton("参照プリセット：GPU / AA6 / OIDN / FFV1")
         preset.clicked.connect(self.preset)
         layout.addWidget(preset)
         buttons = W.QDialogButtonBox(W.QDialogButtonBox.Ok | W.QDialogButtonBox.Cancel)
@@ -203,7 +212,7 @@ class JobDialog(W.QDialog):
         self.fields["aa"].setValue(6)
         self.fields["adaptive"].setChecked(False)
         self.video.setChecked(True)
-        self.denoise.setChecked(True)
+        self.denoise.setChecked(False)
 
     def values(self):
         result = {"range_source": self.range_source.currentData()}
@@ -227,6 +236,7 @@ class Dashboard(W.QMainWindow):
         super().__init__()
         self.root = Path(root).resolve()
         self.store = Store(root)
+        self.history_metrics = read_json(self.root / "data/history_metrics.json", {})
         self.tasks = []
         self.scanning = False
         self.registering_project = False
@@ -326,7 +336,7 @@ class Dashboard(W.QMainWindow):
         self.build_settings_page()
         self.refresh_timer = QtCore.QTimer(self)
         self.refresh_timer.timeout.connect(self.refresh)
-        self.refresh_timer.start(2000)
+        self.refresh_timer.start(5000)
         self.scan_timer = QtCore.QTimer(self)
         # Scene files are inspected only by the explicit update action.
         self.refresh()
@@ -373,7 +383,15 @@ class Dashboard(W.QMainWindow):
         try:
             state = self.store.read()
             self.state = state
-            jobs = [display_metrics(self.root, job) for job in state["jobs"].values()]
+            jobs = []
+            for job in state["jobs"].values():
+                if job["state"] in ACTIVE:
+                    job = display_metrics(self.root, job)
+                else:
+                    cached = self.history_metrics.get(job["id"])
+                    if cached and cached["attempt"] == job.get("attempt"):
+                        job = {**cached, **job}
+                jobs.append(job)
             now = time.time()
             stale = {name: worker_unresponsive(worker, now) for name, worker in state["workers"].items()}
             def unresponsive(job):
@@ -431,11 +449,11 @@ class Dashboard(W.QMainWindow):
                 if job.get("owner") != name or w.get("state") != "working":
                     job = {}
                 offline = stale[name]
-                total, done = job.get("total", 0), job.get("completed", 0)
+                done, total = progress_counts(job)
                 rendering = job.get("state") == "rendering" and not offline
-                worker_rows.append((name, [name, ("更新なし（最終記録: " + LABELS.get(w.get("state"), w.get("state", "不明")) + "）") if offline else LABELS.get(w.get("state"), w.get("state")), ", ".join(w.get("capabilities", {})),
+                worker_rows.append((name, [name, ("更新なし（最終記録: " + LABELS.get(w.get("state"), w.get("state", "不明")) + "）") if offline else ("管理ロック待ち" if w.get("lock_wait") else LABELS.get(w.get("state"), w.get("state"))), ", ".join(w.get("capabilities", {})),
                     str(int(time.time() - w["updated"])) + "秒前", job.get("name", (w.get("job") or "")[:8]), str(w.get("error") or job.get("error") or ""),
-                    "更新なし" if offline else (job.get("maya_phase") if job.get("state") == "opening" else "") or LABELS.get(job.get("state"), LABELS.get(w.get("state"), "")),
+                    "更新なし" if offline else (job.get("maya_phase") if job.get("state") in {"opening", "validating"} else "") or LABELS.get(job.get("state"), LABELS.get(w.get("state"), "")),
                     self.progress(job) if job else "—", f"{min(100, done / total * 100):.1f}%" if total else "—",
                     job.get("frame", "") if rendering else "", (str(job.get("layer", "")) + " / " + str(job.get("camera", ""))) if rendering else "",
                     self.elapsed(job) if job else "—", self.duration(time.time() - job["frame_started"]) if rendering and job.get("frame_started") else "—",
@@ -449,6 +467,9 @@ class Dashboard(W.QMainWindow):
 
     @staticmethod
     def progress(job):
+        if job.get("state") == "validating" and job.get("validation_total"):
+            done, total = progress_counts(job)
+            return f"{done:,} / {total:,} ファイル"
         return str(job.get("completed", 0)) + " / " + str(job.get("total", "?"))
 
     @staticmethod
@@ -812,7 +833,7 @@ class Dashboard(W.QMainWindow):
         def success(result):
             self.preview_bar.setRange(0, 100)
             self.preview_bar.setValue(100)
-            self.preview_label.setText(f"結果HTML：完了 / {result['videos']}動画 / results/dashboard.html")
+            self.preview_label.setText(f"結果HTML：完了 / {result['videos']}本（再利用 {result['reused']}本） / {result['media']}")
             self.open_results_dashboard()
         def failed(error):
             self.preview_label.setText("結果HTML：停止または失敗 / " + error.splitlines()[-1])
@@ -1028,6 +1049,8 @@ class Dashboard(W.QMainWindow):
                 raise ValueError("梱包結果がありません")
             if not mappings:
                 packaged = read_json(root / "data/state.json", {})
+                if packaged.get("schema") == 2:
+                    packaged = Store(root).read()
                 for project in packaged.get("projects", {}).values():
                     mappings.extend({"scene": project["name"], "source": source, "resolved": "", "target": target}
                                     for source, target in project.get("portable", {}).get("mappings", []))
