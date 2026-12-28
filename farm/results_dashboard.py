@@ -31,24 +31,31 @@ def result_folder(video):
     return path.parts[0] if len(path.parts) > 1 else video['name']
 
 
-def latest_reel(state, videos):
-    """Select one publication per scene, keeping every camera from that publication."""
+def publication_times(state):
     published = {}
     for job in state.get('jobs', {}).values():
         if job.get('publication') and job.get('state') == 'complete':
             folder = Path(job['publication']).name.casefold()
             published[folder] = max(published.get(folder, 0), job.get('updated') or 0)
+    return published
 
+
+def publication_order(folder, published):
+    match = re.fullmatch(r'(.+)_(\d{8}_\d{6})(?:_(\d+))?', folder)
+    base, stamp, serial = match.groups() if match else (folder, '', None)
+    # A deleted original can be republished under the undated name.
+    # Editing or copying files later must not change the publication order.
+    if not stamp and folder.casefold() in published:
+        stamp = time.strftime('%Y%m%d_%H%M%S', time.localtime(published[folder.casefold()]))
+    return base.casefold(), (stamp, int(serial or 1), folder)
+
+
+def latest_reel(state, videos):
+    """Select one publication per scene, keeping every camera from that publication."""
+    published = publication_times(state)
     winners = {}
     for folder in {result_folder(v) for v in videos}:
-        match = re.fullmatch(r'(.+)_(\d{8}_\d{6})(?:_(\d+))?', folder)
-        base, stamp, serial = match.groups() if match else (folder, '', None)
-        # A deleted original can be republished under the undated name.
-        # Editing or copying files later must not change the publication order.
-        if not stamp and folder.casefold() in published:
-            stamp = time.strftime('%Y%m%d_%H%M%S', time.localtime(published[folder.casefold()]))
-        rank = (stamp, int(serial or 1), folder)
-        key = base.casefold()
+        key, rank = publication_order(folder, published)
         if key not in winners or rank > winners[key]:
             winners[key] = rank
     selected = {rank[-1] for rank in winners.values()}
@@ -121,6 +128,7 @@ def collect_results(store, sequence_fps='24', checks=None):
     checksum = checks.checksum if checks else sha256
     state = store.read()
     videos, previews = [], {}
+    published, preview_ranks = publication_times(state), {}
     excluded = []
     known_files = set()
     image_hashes = {}
@@ -221,6 +229,7 @@ def collect_results(store, sequence_fps='24', checks=None):
         name = scene_name(state, job)
         identities[folder] = (sid, name)
         pairs = set()
+        rank = publication_order(folder, published)[1]
         for frame in sorted(manifest.get('frames', {}).values(), key=lambda f: f['frame']):
             guard()
             beauty = next((f for f in frame['files'] if f.get('pass') == 'beauty'), None)
@@ -237,7 +246,8 @@ def collect_results(store, sequence_fps='24', checks=None):
                 if frame.get('camera') and frame.get('layer'):
                     cameras[image] = frame['camera']
                     pairs.add((frame['layer'], frame['camera']))
-            if beauty and sid not in previews and image.is_file():
+            if beauty and rank > preview_ranks.get(sid, ()) and image.is_file():
+                preview_ranks[sid] = rank
                 previews[sid] = {'path': image, 'sha256': beauty['sha256'], 'maya_view': views.get(image)}
         # The standalone FastDVDnet exporter numbers sorted layer/camera pairs.
         for index, (layer, camera) in enumerate(sorted(pairs), 1):
@@ -613,6 +623,10 @@ def build_dashboard(store, config, progress=None, cancelled=None):
             report('連結動画を復号して検証中')
             command(['-i', 'combined.mp4', '-map', '0:v:0', '-f', 'null', '-'])
         cards = []
+        # First camera of the reel publication. Keep history-only cards visible too.
+        thumbnail_clips = {}
+        for video in reel + videos:
+            thumbnail_clips.setdefault(video['scene_id'], video)
         scenes = dict(state['scenes'])
         for video in videos:
             if video['scene_id'] not in scenes and video.get('external'):
@@ -630,7 +644,7 @@ def build_dashboard(store, config, progress=None, cancelled=None):
             card = {'id': sid, 'name': scene_name(state, {'scene_id': sid, 'name': scene['name']}),
                     'status': scene.get('state', '不明') if scene.get('state') in {'updated', 'missing', 'error'} else job.get('state', scene.get('state', '不明')), 'completed': job.get('completed', 0),
                     'total': job.get('total', 0), 'owner': job.get('owner') or '—'}
-            clip = next((v for v in videos if v['scene_id'] == sid), None)
+            clip = thumbnail_clips.get(sid)
             card['status'] = STATUS.get(card['status'], card['status'])
             if clip:
                 card['thumbnail'] = clip['thumbnail']

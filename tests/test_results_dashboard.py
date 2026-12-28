@@ -110,6 +110,9 @@ class DashboardTests(unittest.TestCase):
         if not ffmpeg.is_file():
             self.skipTest('Requires farm FFmpeg')
         for folder in ('shot039', 'shot039_20240101_090000', 'shot039_20240101_100000'):
+            with self.store.transaction() as state:
+                state['jobs'][folder] = {'id': folder, 'scene_id': 'shared', 'name': 'shot039',
+                                         'state': 'complete', 'publication': 'results/' + folder, 'updated': 1}
             target = self.store.root / 'results' / folder / 'raw/shot039_CamShape/masterLayer/OCIO_PNG'
             target.mkdir(parents=True)
             image = QImage(64, 64, QImage.Format_RGB888)
@@ -121,6 +124,11 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(len(manifest['videos']), 3)
         linked = [v['caption'] for v in manifest['videos'] if v['browser'] in manifest['combined_sources']]
         self.assertEqual(linked, ['shot039_20240101_100000 / shot039_CamShape'])
+        html = (self.store.root / 'results/dashboard.html').read_text(encoding='utf-8')
+        self.assertEqual(html.count('<article>'), 1)
+        for video in manifest['videos']:
+            self.assertIn('/' + video['browser'], html)
+            self.assertEqual('/' + video['thumbnail'] in html, video['browser'] in manifest['combined_sources'])
         self.assertTrue((output / 'combined.mp4').is_file())
 
     def test_reuse_is_independent_and_recovers_from_damage(self):
