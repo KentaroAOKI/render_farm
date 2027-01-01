@@ -14,6 +14,20 @@ from farm.store import Store
 
 
 class StaleDisplayTests(unittest.TestCase):
+    def test_orphaned_queue_label_is_hidden(self):
+        app = QApplication.instance() or QApplication([])
+        root = Path(__file__).parent / 'runtime' / ('orphan_' + uuid.uuid4().hex[:8])
+        store = Store(root)
+        with store.transaction() as state:
+            state['projects']['project'] = {'name': 'Example', 'maya_version': '2027'}
+            state['scenes']['scene'] = {'id': 'scene', 'project_id': 'project', 'name': 'scene',
+                'relative': 'scenes/scene.mb', 'revision': 'v1', 'state': 'queued', 'maya_version': '2027'}
+        window = Dashboard(root)
+        try:
+            self.assertEqual(window.scenes.item(0, 5).text(), '未レンダリング')
+        finally:
+            window.close()
+
     def test_stale_render_is_not_counted_as_live(self):
         app = QApplication.instance() or QApplication([])
         root = Path(__file__).parent / 'runtime' / ('stale_display_' + uuid.uuid4().hex[:8])

@@ -408,6 +408,9 @@ class Dashboard(W.QMainWindow):
                 relevant = [j for j in jobs if j["scene_id"] == scene["id"] and j["scene_revision"] == scene["revision"] and j["state"] != "deleted"]
                 j = max(relevant, key=lambda j: j["created"]) if relevant else {}
                 status = j.get("state", scene["state"]) if scene["state"] not in {"updated", "missing", "error"} else scene["state"]
+                # Older clients may leave queued behind after deleting the last job.
+                if not relevant and status == "queued":
+                    status = "unrendered"
                 stale_job = unresponsive(j)
                 if status in {"failed", "error", "missing"}:
                     scene_colors[scene["id"]] = "#FDE2E2"

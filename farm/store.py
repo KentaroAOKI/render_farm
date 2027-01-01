@@ -15,6 +15,18 @@ ACTIVE = {"claimed", "opening", "rendering", "validating", "postprocessing", "pu
 TERMINAL = {"complete", "failed", "deleted"}
 
 
+def sync_deleted_job_scene(state, scene):
+    """Reconcile the current revision only, without changing published results."""
+    if scene.get("state") != "queued":
+        return
+    remaining = [j for j in state["jobs"].values()
+                 if j["scene_id"] == scene["id"] and j["scene_revision"] == scene["revision"]
+                 and j["state"] != "deleted"]
+    if any(j["state"] not in TERMINAL for j in remaining):
+        return
+    scene["state"] = "complete" if any(j["state"] == "complete" for j in remaining) else "unrendered"
+
+
 class OwnershipLostError(PermissionError):
     """A rejected ownership token, distinct from filesystem permission failures."""
 
@@ -333,7 +345,10 @@ class Store:
                 job["publication"] = publication
             scene = s["scenes"].get(job["scene_id"])
             if scene and scene["revision"] == job["scene_revision"]:
-                scene["state"] = "complete" if state == "complete" else "unrendered"
+                if state == "deleted":
+                    sync_deleted_job_scene(s, scene)
+                else:
+                    scene["state"] = "complete" if state == "complete" else "unrendered"
                 if publication:
                     scene["latest"] = publication
 
@@ -347,6 +362,10 @@ class Store:
                     job["control"] = "delete" if action == "delete" else "pause"
                 else:
                     job["state"] = "deleted" if action == "delete" else "held"
+                    if action == "delete":
+                        scene = s["scenes"].get(job["scene_id"])
+                        if scene and scene["revision"] == job["scene_revision"]:
+                            sync_deleted_job_scene(s, scene)
             elif action in {"resume", "retry"}:
                 scene = s["scenes"].get(job["scene_id"], {})
                 if scene.get("revision") != job["scene_revision"] or scene.get("state") in {"missing", "error"}:
