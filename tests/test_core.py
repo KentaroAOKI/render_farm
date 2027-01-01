@@ -299,6 +299,23 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(self.store.read()["jobs"][jid]["state"], "claimed")
         self.store.finish(jid, claimed["token"], "paused")
         self.assertEqual(self.store.read()["jobs"][jid]["state"], "deleted")
+        self.assertEqual(self.store.read()["scenes"][self.sid]["state"], "unrendered")
+
+    def test_delete_only_clears_queue_after_last_job(self):
+        first = self.job()
+        second = self.job(end=1)
+        self.store.action(first, "hold", 0)
+        self.store.action(second, "delete", 0)
+        self.assertEqual(self.store.read()["scenes"][self.sid]["state"], "queued")
+        self.store.action(first, "delete", 1)
+        self.assertEqual(self.store.read()["scenes"][self.sid]["state"], "unrendered")
+
+    def test_delete_rerender_keeps_completed_revision(self):
+        first = self.job()
+        self.store.finish(first, self.claim()["token"], "complete", publication="results/example")
+        self.store.action(self.job(), "delete", 0)
+        scene = self.store.read()["scenes"][self.sid]
+        self.assertEqual((scene["state"], scene["latest"]), ("complete", "results/example"))
 
     def test_project_update_holds_pending_without_autoenqueue(self):
         jid = self.job()
