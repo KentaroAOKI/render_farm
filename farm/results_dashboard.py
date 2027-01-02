@@ -573,7 +573,7 @@ def build_dashboard(store, config, progress=None, cancelled=None):
                 raise ValueError('日本語テロップ用フォント（メイリオ等）が見つかりません')
             shutil.copyfile(font, output / 'font.ttc')
             tools_key = (sha256(output / 'font.ttc'), sha256(ffmpeg))
-        encoding = ['-c:v', 'libx264', '-preset', 'fast', '-crf', '20', '-pix_fmt', 'yuv420p', '-movflags', '+faststart']
+        encoding = ['-c:v', 'libx264', '-preset', 'slow', '-crf', '16', '-pix_fmt', 'yuv444p', '-movflags', '+faststart']
         thumb_filter = 'scale=640:-2'
         for index, video in enumerate(videos, 1):
             report('動画変換・テロップ追加: ' + video['name'], index - 1, len(videos))

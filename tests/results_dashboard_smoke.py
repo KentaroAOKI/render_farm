@@ -41,7 +41,7 @@ reel = root / result['media'] / 'combined.mp4'
 probe = subprocess.run([str(ROOT / 'bin/ffprobe.exe'), '-v', 'error', '-count_frames', '-select_streams', 'v:0',
                         '-show_streams', '-of', 'json', str(reel)], capture_output=True, check=True, **command_flags())
 stream = json.loads(probe.stdout)['streams'][0]
-assert stream['codec_name'] == 'h264' and stream['pix_fmt'] == 'yuv420p'
+assert stream['codec_name'] == 'h264' and stream['pix_fmt'] == 'yuv444p'
 assert (stream['width'], stream['height']) == (1920, 1080)
 assert stream['avg_frame_rate'] == '24/1'
 assert int(stream['nb_read_frames']) == 9, stream
